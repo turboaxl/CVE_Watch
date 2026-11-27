@@ -15,6 +15,8 @@ const TRENDING_DEPTH = "90";         // l'accueil se cale sur la fenêtre des Po
 const DEFAULTS = { q: "", poc: false, strict: false, days: "30", sort: "published", magic: "" };
 const state = { view: "trending", ...DEFAULTS, severity: new Set(), page: 1, depth: TRENDING_DEPTH };
 
+let likesRetry = 0;
+let likesRetryTimer;
 let wasUpdating = false;
 let statusTimer;
 let trendingTimer;
@@ -81,6 +83,13 @@ function readUrl() {
 
 function filterParams() {
   const p = new URLSearchParams();
+  // Les favoris sont une liste à part : aucun filtre de recherche ne s'y applique. Sinon un
+  // terme resté dans la barre masque la CVE qu'on vient d'ajouter — elle semble perdue.
+  if (state.view === "likes") {
+    p.set("liked", "1");
+    if (state.sort !== DEFAULTS.sort) p.set("sort", state.sort);
+    return p;
+  }
   if (state.q) p.set("q", state.q);
   if (state.poc) p.set("poc", "1");
   if (state.strict) p.set("strict", "1");
@@ -88,7 +97,6 @@ function filterParams() {
   if (state.severity.size) p.set("severity", [...state.severity].join(","));
   if (state.sort !== DEFAULTS.sort) p.set("sort", state.sort);
   if (state.magic) p.set("magic", state.magic);
-  if (state.view === "likes") p.set("liked", "1");
   return p;
 }
 
@@ -122,11 +130,13 @@ function syncControls() {
 
 // ------------------------------------------------------------------ vues
 function setView(view) {
-  // L'accueil repart propre : barre de recherche vidée et période calée sur 3 mois
-  // (la fenêtre des PoC trending). La préférence enregistrée n'est pas écrasée.
-  if (view === "trending") {
-    state.depth = TRENDING_DEPTH;
-    state.q = "";
+  // L'accueil et les favoris repartent propres : barre de recherche vidée et filtres remis
+  // à zéro, pour que le bandeau décrive bien ce qui est affiché. L'accueil cale en plus la
+  // période sur 3 mois (la fenêtre des PoC trending) ; la préférence enregistrée n'est pas écrasée.
+  if (view !== "list") {
+    Object.assign(state, DEFAULTS, { severity: new Set() });
+    if (view === "trending") state.depth = TRENDING_DEPTH;
+    likesRetry = 0;
   }
   state.view = view;
   state.page = 1;
@@ -160,6 +170,11 @@ async function loadList() {
   p.set("page", state.page);
   const data = await (await fetch("/api/cves?" + p)).json();
   renderList(data);
+  // Un favori absent de la base (liké depuis une carte trending) est récupéré en arrière-plan :
+  // on recharge quelques fois pour qu'il apparaisse sans intervention.
+  clearTimeout(likesRetryTimer);
+  if (!data.pending) likesRetry = 0;
+  else if (likesRetry++ < 3) likesRetryTimer = setTimeout(loadList, 6000);
 }
 
 function renderList(data) {
@@ -174,7 +189,9 @@ function renderList(data) {
         ${hpBar(v.score, v.severity)}
         <span class="date">${fmtDate(v.published)}</span>
       </div>
-      <p class="summary">${truncate(v.summary, SUMMARY_MAX)}</p>
+      <p class="summary">${v.unknown
+        ? '<span class="more">Not found on the NVD — withdrawn, or not published yet.</span>'
+        : truncate(v.summary, SUMMARY_MAX)}</p>
       ${v.tags.length ? `<div class="tags">${esc(v.tags.join(" · "))}</div>` : ""}
       ${heartBtn(v.id, v.liked)}
     </article>`).join("")

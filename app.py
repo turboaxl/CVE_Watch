@@ -195,6 +195,13 @@ def list_cves():
             clause = " AND ".join(["search_prod LIKE ?"] * len(tokens))
             loose = conn.execute(f"SELECT COUNT(*) FROM cves WHERE {clause}", tokens).fetchone()[0] == 0
         where, params = _filters(conn, loose=loose)
+        # Un favori ajouté depuis une carte trending peut ne pas être encore en base : il
+        # resterait invisible, et impossible à retirer. On relance sa récupération ici, à
+        # chaque consultation des favoris, pour que la liste se répare d'elle-même.
+        pending = []
+        if request.args.get("liked") == "1":
+            pending = [r[0] for r in conn.execute(
+                "SELECT cve_id FROM likes WHERE cve_id NOT IN (SELECT id FROM cves)")]
         total = conn.execute(f"SELECT COUNT(*) FROM cves{where}", params).fetchone()[0]
         rows = conn.execute(
             f"""SELECT id, published, description, score, severity, tags, has_poc, poc_count, max_stars,
@@ -208,7 +215,16 @@ def list_cves():
         "has_poc": bool(r["has_poc"]), "poc_count": r["poc_count"],
         "max_stars": r["max_stars"] if r["max_stars"] >= 0 else None, "liked": bool(r["liked"]),
     } for r in rows]
-    return jsonify(total=total, page=page, per_page=per_page, items=items)
+    if pending:
+        updater.prefetch_cves(pending)
+        # Affichés quand même, en squelette : une CVE retirée du catalogue ne sera jamais
+        # retrouvée, et sans carte elle resterait un favori invisible, impossible à enlever.
+        if page == 1:
+            items += [{"id": cid, "published": None, "score": None, "severity": None,
+                       "summary": "", "tags": [], "has_poc": False, "poc_count": 0,
+                       "max_stars": None, "liked": True, "unknown": True} for cid in pending]
+        total += len(pending)
+    return jsonify(total=total, page=page, per_page=per_page, items=items, pending=len(pending))
 
 
 @app.get("/api/cves/<cve_id>")
