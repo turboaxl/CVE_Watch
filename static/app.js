@@ -2,17 +2,19 @@
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => document.querySelectorAll(sel);
-const SEV_LABEL = { CRITICAL: "Critique", HIGH: "Haute", MEDIUM: "Moyenne", LOW: "Basse" };
+const SEV_LABEL = { CRITICAL: "Critical", HIGH: "High", MEDIUM: "Medium", LOW: "Low" };
 const PER_PAGE = 50;
-const TAGS_COLLAPSED = 12;
 const SUMMARY_MAX = 150;
-const SIDEBAR = { min: 200, max: 480, default: 260 };
 const VIEWS = ["trending", "list", "likes"];
 
-const DEFAULTS = { q: "", poc: false, days: "30", sort: "published", tagMode: "any", product: "", version: "", magic: "", dateField: "published" };
-const state = { view: "trending", ...DEFAULTS, severity: new Set(), tags: new Set(), page: 1, depth: "180" };
-let tagCounts = [];
-let tagsExpanded = false;
+// Période unique, partagée par l'accueil, la liste et la profondeur interrogée à la NVD
+const DEPTHS = { 30: "1 month", 90: "3 months", 180: "6 months", 365: "1 year", 730: "2 years", 1095: "3 years" };
+const DEFAULT_DEPTH = "30";          // une nouvelle recherche repart sur 1 mois
+const TRENDING_DEPTH = "90";         // l'accueil se cale sur la fenêtre des PoC trending
+
+const DEFAULTS = { q: "", poc: false, strict: false, days: "30", sort: "published", magic: "" };
+const state = { view: "trending", ...DEFAULTS, severity: new Set(), page: 1, depth: TRENDING_DEPTH };
+
 let wasUpdating = false;
 let statusTimer;
 let trendingTimer;
@@ -24,7 +26,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 const fmtDate = (iso, opts = { day: "numeric", month: "short" }) => iso
-  ? new Date(iso + (iso.length > 10 && !iso.endsWith("Z") ? "Z" : "")).toLocaleDateString("fr-FR", opts) : "";
+  ? new Date(iso + (iso.length > 10 && !iso.endsWith("Z") ? "Z" : "")).toLocaleDateString("en-GB", opts) : "";
 
 const safeUrl = (u) => /^https?:\/\//i.test(u) ? u : "#";
 
@@ -53,7 +55,7 @@ const HEART_PATH = "M12 20.5S3 15 3 8.8C3 6.1 5.1 4 7.7 4c1.8 0 3.4 1 4.3 2.5C12
 
 const heartBtn = (id, liked) => `
   <button class="heart${liked ? " liked" : ""}" type="button" data-like="${esc(id)}" aria-pressed="${liked}"
-          title="${liked ? "Retirer des favoris" : "Ajouter aux favoris"}">
+          title="${liked ? "Remove from favourites" : "Add to favourites"}">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="${HEART_PATH}"/></svg>
   </button>`;
 
@@ -69,15 +71,11 @@ function readUrl() {
   state.view = VIEWS.includes(p.get("view")) ? p.get("view") : (p.toString() ? "list" : "trending");
   state.q = p.get("q") || "";
   state.poc = p.get("poc") === "1";
+  state.strict = p.get("strict") === "1";
   state.days = p.has("days") ? p.get("days") : DEFAULTS.days;
   state.severity = new Set((p.get("severity") || "").split(",").filter(Boolean));
   state.sort = p.get("sort") || DEFAULTS.sort;
-  state.tags = new Set((p.get("tags") || "").split(",").filter(Boolean));
-  state.tagMode = p.get("tag_mode") === "all" ? "all" : "any";
-  state.product = p.get("product") || "";
   state.magic = p.get("magic") || "";
-  state.dateField = p.get("date_field") === "poc" ? "poc" : "published";
-  state.version = p.get("version") || "";
   state.page = parseInt(p.get("page") || "1", 10);
 }
 
@@ -85,15 +83,11 @@ function filterParams() {
   const p = new URLSearchParams();
   if (state.q) p.set("q", state.q);
   if (state.poc) p.set("poc", "1");
+  if (state.strict) p.set("strict", "1");
   p.set("days", state.days);
   if (state.severity.size) p.set("severity", [...state.severity].join(","));
   if (state.sort !== DEFAULTS.sort) p.set("sort", state.sort);
-  if (state.tags.size) p.set("tags", [...state.tags].join(","));
-  if (state.tagMode === "all") p.set("tag_mode", "all");
-  if (state.product) p.set("product", state.product);
   if (state.magic) p.set("magic", state.magic);
-  if (state.dateField === "poc") p.set("date_field", "poc");
-  if (state.version) p.set("version", state.version);
   if (state.view === "likes") p.set("liked", "1");
   return p;
 }
@@ -107,35 +101,33 @@ function writeUrl() {
   history.replaceState(null, "", "?" + p);
 }
 
-const hasFilters = () => state.q || state.poc || state.days !== DEFAULTS.days || state.severity.size || state.tags.size
-  || state.product || state.version || state.magic || state.dateField !== DEFAULTS.dateField;
+const hasFilters = () => state.q || state.poc || state.strict || state.days !== DEFAULTS.days || state.severity.size
+  || state.magic;
 
 function syncControls() {
-  for (const [sel, val] of [["#search", state.q], ["#f-product", state.product], ["#f-version", state.version]]) {
-    if (document.activeElement !== $(sel)) $(sel).value = val;
-  }
+  if (document.activeElement !== $("#search")) $("#search").value = state.q;
   $("#f-poc").setAttribute("aria-pressed", String(state.poc));
-  $("#f-tag-all").setAttribute("aria-pressed", String(state.tagMode === "all"));
-  $("#f-tag-all").hidden = state.tags.size < 2;
+  $("#f-strict").setAttribute("aria-pressed", String(state.strict));
   $("#btn-reset").hidden = !hasFilters();
-  $$("#f-days button").forEach((b) => b.classList.toggle("active", b.dataset.v === state.days));
   $$("#f-severity .opt").forEach((b) => b.classList.toggle("active", state.severity.has(b.dataset.v)));
   $$("#f-sort .opt").forEach((b) => b.classList.toggle("active", b.dataset.v === state.sort));
   $$("#f-depth .opt").forEach((b) => b.classList.toggle("active", b.dataset.v === state.depth));
-  $$("#f-datefield .opt").forEach((b) => b.classList.toggle("active", b.dataset.v === state.dateField));
   $("#depth-label").textContent = DEPTHS[state.depth];
-  // Compteurs sur les sections repliables
-  const comp = state.tags.size + (state.product ? 1 : 0) + (state.version ? 1 : 0);
   $("#sev-badge").textContent = state.severity.size || "";
-  $("#comp-badge").textContent = comp || "";
   $("#magic-badge").textContent = state.magic ? "1" : "";
   renderMagic();
   renderAddMagic();
-  $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === state.view));
+  $("#btn-likes").setAttribute("aria-pressed", String(state.view === "likes"));
 }
 
 // ------------------------------------------------------------------ vues
 function setView(view) {
+  // L'accueil repart propre : barre de recherche vidée et période calée sur 3 mois
+  // (la fenêtre des PoC trending). La préférence enregistrée n'est pas écrasée.
+  if (view === "trending") {
+    state.depth = TRENDING_DEPTH;
+    state.q = "";
+  }
   state.view = view;
   state.page = 1;
   render();
@@ -149,7 +141,6 @@ function render() {
   syncControls();
   if (state.view === "trending") {
     loadTrending();
-    loadTags();
   } else {
     loadList();
   }
@@ -168,27 +159,18 @@ async function loadList() {
   p.set("per_page", PER_PAGE);
   p.set("page", state.page);
   const data = await (await fetch("/api/cves?" + p)).json();
-  tagCounts = data.tags;
   renderList(data);
-  renderTags();
-}
-
-async function loadTags() {
-  const p = filterParams();
-  p.set("per_page", 10);
-  tagCounts = (await (await fetch("/api/cves?" + p)).json()).tags;
-  renderTags();
 }
 
 function renderList(data) {
   const likes = state.view === "likes";
-  $("#list-title").textContent = likes ? "Favoris" : state.magic ? `✦ ${state.magic}` : "Vulnérabilités";
-  $("#result-count").textContent = `${data.total.toLocaleString("fr-FR")} résultat${data.total > 1 ? "s" : ""}`;
+  $("#list-title").textContent = likes ? "Favourites" : state.magic ? `✦ ${state.magic}` : "Vulnerabilities";
+  $("#result-count").textContent = `${data.total.toLocaleString("en-GB")} result${data.total > 1 ? "s" : ""}`;
   $("#list").innerHTML = data.items.length ? data.items.map((v) => `
     <article class="card" tabindex="0" data-id="${esc(v.id)}">
       <div class="card-top">
         <span class="cve-id">${esc(v.id)}</span>
-        ${v.has_poc ? `<span class="poc" title="${v.poc_count} exploit(s) public(s)${v.max_stars != null ? ` · ★ ${v.max_stars}` : ""}">POC</span>` : ""}
+        ${v.has_poc ? `<span class="poc" title="${v.poc_count} public exploit(s)${v.max_stars != null ? ` · ★ ${v.max_stars}` : ""}">POC</span>` : ""}
         ${hpBar(v.score, v.severity)}
         <span class="date">${fmtDate(v.published)}</span>
       </div>
@@ -196,59 +178,41 @@ function renderList(data) {
       ${v.tags.length ? `<div class="tags">${esc(v.tags.join(" · "))}</div>` : ""}
       ${heartBtn(v.id, v.liked)}
     </article>`).join("")
-    : `<p class="empty">${likes ? "Aucun favori pour l'instant. Cliquez sur un cœur pour en ajouter." : "Aucune vulnérabilité ne correspond à ces filtres."}</p>`;
+    : `<p class="empty">${likes ? "No favourites yet. Click a heart to add one." : "No vulnerability matches these filters."}</p>`;
 
   const pages = Math.max(1, Math.ceil(data.total / data.per_page));
   // Saut direct : sur de longues listes, atteindre une page éloignée au clic-à-clic est pénible
   $("#pager").innerHTML = pages > 1 ? `
-    <button data-p="1" ${data.page <= 1 ? "disabled" : ""} title="Première page">⏮</button>
-    <button data-p="${data.page - 1}" ${data.page <= 1 ? "disabled" : ""}>◀ PRÉC.</button>
+    <button data-p="1" ${data.page <= 1 ? "disabled" : ""} title="First page">⏮</button>
+    <button data-p="${data.page - 1}" ${data.page <= 1 ? "disabled" : ""}>◀ PREV</button>
     <span class="jump">page
       <input id="page-input" type="number" min="1" max="${pages}" value="${data.page}"
-             aria-label="Aller à la page"> / ${pages}</span>
-    <button data-p="${data.page + 1}" ${data.page >= pages ? "disabled" : ""}>SUIV. ▶</button>
-    <button data-p="${pages}" ${data.page >= pages ? "disabled" : ""} title="Dernière page">⏭</button>` : "";
-}
-
-function renderTags() {
-  const filter = $("#tag-search").value.trim().toLowerCase();
-  // Les tags sélectionnés restent toujours visibles en tête
-  const counts = new Map(tagCounts.map((t) => [t.tag, t.count]));
-  const selected = [...state.tags].map((t) => ({ tag: t, count: counts.get(t) || 0 }));
-  const others = tagCounts.filter((t) => !state.tags.has(t.tag));
-  let shown = [...selected, ...others].filter((t) => !filter || t.tag.toLowerCase().includes(filter));
-  const total = shown.length;
-  if (!tagsExpanded) shown = shown.slice(0, Math.max(TAGS_COLLAPSED, selected.length));
-
-  $("#tag-list").innerHTML = shown.map((t) => `
-    <button class="opt${state.tags.has(t.tag) ? " active" : ""}" data-tag="${esc(t.tag)}">
-      ${esc(t.tag)}<span class="count">${t.count}</span>
-    </button>`).join("") || `<p class="note">Aucun tag</p>`;
-
-  $("#tag-search").hidden = !tagsExpanded;
-  const more = $("#tag-more");
-  more.hidden = !tagsExpanded && total <= TAGS_COLLAPSED;
-  more.textContent = tagsExpanded ? "Réduire" : `Voir les ${total} technos`;
+             aria-label="Go to page"> / ${pages}</span>
+    <button data-p="${data.page + 1}" ${data.page >= pages ? "disabled" : ""}>NEXT ▶</button>
+    <button data-p="${pages}" ${data.page >= pages ? "disabled" : ""} title="Last page">⏭</button>` : "";
 }
 
 // ------------------------------------------------------------------ trending
 async function loadTrending(attempt = 0) {
   const list = $("#trending-list");
-  if (!attempt) list.innerHTML = `<p class="empty"><span class="spinner"></span>Recherche des PoC sur GitHub…</p>`;
+  if (!attempt) list.innerHTML = `<p class="empty"><span class="spinner"></span>Searching GitHub for PoCs…</p>`;
   let data;
   try {
-    data = await (await fetch("/api/trending")).json();
+    data = await (await fetch("/api/trending?days=" + encodeURIComponent(state.depth))).json();
   } catch {
-    list.innerHTML = `<p class="empty">GitHub ne répond pas. Réessayez plus tard.</p>`;
+    list.innerHTML = `<p class="empty">GitHub is not responding. Try again later.</p>`;
     return;
   }
   if (state.view !== "trending") return;
+  $("#trending-sub").textContent =
+    `The ${data.items.length} CVEs with the most starred GitHub PoCs, created over ${DEPTHS[String(data.days)] || data.days + " d"}. `
+    + `A CVE appears only once: its PoCs are grouped.`;
   list.innerHTML = data.items.length ? data.items.map((t, i) => `
     <article class="card trend" tabindex="0" data-id="${esc(t.cve_id)}">
       <div class="card-top">
         <span class="rank">${String(i + 1).padStart(2, "0")}</span>
         <span class="repo">${esc(t.name)}</span>
-        <span class="stars">★ ${t.stars.toLocaleString("fr-FR")}</span>
+        <span class="stars">★ ${t.stars.toLocaleString("en-GB")}</span>
         ${t.poc_count > 1 ? `<span class="poc-count">${t.poc_count} PoC</span>` : ""}
       </div>
       <div class="sub">
@@ -256,17 +220,17 @@ async function loadTrending(attempt = 0) {
         ${t.known ? hpBar(t.score, t.severity) : ""}
         ${t.tags.length ? `<span class="tags">${esc(t.tags.join(" · "))}</span>` : ""}
       </div>
-      <p class="summary">${truncate(t.description || t.summary || "", SUMMARY_MAX) || '<span class="more">Pas de description.</span>'}</p>
-      ${(t.others || []).length ? `<div class="others">Autres PoC :
+      <p class="summary">${truncate(t.description || t.summary || "", SUMMARY_MAX) || '<span class="more">No description.</span>'}</p>
+      ${(t.others || []).length ? `<div class="others">Other PoCs:
         ${t.others.slice(0, 4).map((o) => `<a href="${esc(safeUrl(o.url))}" target="_blank" rel="noopener">${esc(o.name)} <span class="stars">★ ${o.stars}</span></a>`).join("")}
         ${t.others.length > 4 ? `<span class="more">+ ${t.others.length - 4}</span>` : ""}</div>` : ""}
       <div class="foot">
-        <span>Créé le ${fmtDate(t.created, { day: "numeric", month: "short", year: "numeric" })}</span>
-        <a href="${esc(safeUrl(t.url))}" target="_blank" rel="noopener">Voir sur GitHub ▶</a>
+        <span>Created on ${fmtDate(t.created, { day: "numeric", month: "short", year: "numeric" })}</span>
+        <a href="${esc(safeUrl(t.url))}" target="_blank" rel="noopener">View on GitHub ▶</a>
       </div>
       ${heartBtn(t.cve_id, t.liked)}
     </article>`).join("")
-    : `<p class="empty">Aucun PoC trouvé sur GitHub.</p>`;
+    : `<p class="empty">No PoC found on GitHub.</p>`;
 
   // Les CVE absentes de la base sont récupérées en arrière-plan : on rafraîchit quelques fois
   if (data.pending && attempt < 30) trendingTimer = setTimeout(() => loadTrending(attempt + 1), 8000);
@@ -279,7 +243,7 @@ async function toggleLike(btn) {
   const setAll = (on) => $$(`.heart[data-like="${CSS.escape(id)}"]`).forEach((b) => {
     b.classList.toggle("liked", on);
     b.setAttribute("aria-pressed", String(on));
-    b.title = on ? "Retirer des favoris" : "Ajouter aux favoris";
+    b.title = on ? "Remove from favourites" : "Add to favourites";
   });
   setAll(liked);
   btn.classList.remove("pop"); void btn.offsetWidth; btn.classList.add("pop");
@@ -296,7 +260,7 @@ async function toggleLike(btn) {
 
 // ------------------------------------------------------------------ détail
 async function openDetail(id) {
-  $("#drawer-content").innerHTML = `<p class="note"><span class="spinner"></span>Chargement de ${esc(id)}…</p>`;
+  $("#drawer-content").innerHTML = `<p class="note"><span class="spinner"></span>Loading ${esc(id)}…</p>`;
   $("#drawer").classList.add("open");
   $("#drawer").setAttribute("aria-hidden", "false");
   $("#drawer-backdrop").hidden = false;
@@ -304,7 +268,7 @@ async function openDetail(id) {
 
   const res = await fetch("/api/cves/" + encodeURIComponent(id));
   if (!res.ok) {
-    $("#drawer-content").innerHTML = `<h2>${esc(id)}</h2><p class="note">Cette CVE est introuvable sur la NVD pour le moment.</p>`;
+    $("#drawer-content").innerHTML = `<h2>${esc(id)}</h2><p class="note">This CVE cannot be found on the NVD right now.</p>`;
     return;
   }
   const v = await res.json();
@@ -312,10 +276,10 @@ async function openDetail(id) {
 
   $("#drawer-content").innerHTML = `
     <div class="head"><h2>${esc(v.id)}</h2>${heartBtn(v.id, v.liked)}</div>
-    ${v.aliases.length ? `<div class="aliases">Alias : ${v.aliases.map((a) => `<b>${esc(a)}</b>`).join(", ")}</div>` : ""}
+    ${v.aliases.length ? `<div class="aliases">Aliases: ${v.aliases.map((a) => `<b>${esc(a)}</b>`).join(", ")}</div>` : ""}
     <div class="meta">
       ${hpBar(v.score, v.severity)}
-      <span>Publiée le ${fmtDate(v.published, { day: "numeric", month: "long", year: "numeric" })}</span>
+      <span>Published on ${fmtDate(v.published, { day: "numeric", month: "long", year: "numeric" })}</span>
       <a href="https://nvd.nist.gov/vuln/detail/${esc(v.id)}" target="_blank" rel="noopener">NVD ▶</a>
     </div>
     ${v.tags.length ? `<div class="meta tags">${esc(v.tags.join(" · "))}</div>` : ""}
@@ -325,27 +289,27 @@ async function openDetail(id) {
     ${v.vector || v.cwes.length ? `<div class="small">${esc(v.vector || "")}${v.vector && v.cwes.length ? " · " : ""}${v.cwes.map((c) =>
       `<a href="https://cwe.mitre.org/data/definitions/${esc(c.slice(4))}.html" target="_blank" rel="noopener">${esc(c)}</a>`).join(", ")}</div>` : ""}
 
-    <h4>EXPLOITS PUBLICS${v.pocs.length ? ` (${v.pocs.length})` : ""}</h4>
+    <h4>PUBLIC EXPLOITS${v.pocs.length ? ` (${v.pocs.length})` : ""}</h4>
     ${v.pocs.length ? `
-      ${hasGithub ? `<p class="note warn">PoC non vérifiés : relisez le code avant de l'exécuter.</p>` : ""}
+      ${hasGithub ? `<p class="note warn">Unverified PoCs: review the code before running it.</p>` : ""}
       <ul class="poc-list">${v.pocs.map((p) => `
         <li>
           <a href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener">${esc(p.name || p.url)}</a>
           <span class="stars">${p.stars != null ? `★ ${p.stars}` : esc(p.source)}</span>
           ${p.description ? `<span class="desc">${esc(p.description)}</span>` : ""}
         </li>`).join("")}</ul>`
-      : `<p class="note">Aucun code d'exploitation public référencé.</p>`}
+      : `<p class="note">No public exploit code listed.</p>`}
 
-    ${v.versions.length ? `<h4>VERSIONS AFFECTÉES</h4>
+    ${v.versions.length ? `<h4>AFFECTED VERSIONS</h4>
       <ul class="versions">${v.versions.slice(0, 15).map((r) =>
         `<li><span class="product">${esc(r.product)}</span><code>${esc(r.range)}</code></li>`).join("")}
-      ${v.versions.length > 15 ? `<li class="note">+ ${v.versions.length - 15} autres</li>` : ""}</ul>`
-    : v.products.length ? `<h4>PRODUITS AFFECTÉS</h4>
+      ${v.versions.length > 15 ? `<li class="note">+ ${v.versions.length - 15} more</li>` : ""}</ul>`
+    : v.products.length ? `<h4>AFFECTED PRODUCTS</h4>
       <ul class="products">${v.products.slice(0, 10).map((p) => `<li>${esc(p)}</li>`).join("")}
-      ${v.products.length > 10 ? `<li class="note">+ ${v.products.length - 10} autres</li>` : ""}</ul>` : ""}
-    ${v.versions.length ? "" : `<p class="note">Pas de plage de versions publiée pour cette CVE.</p>`}
+      ${v.products.length > 10 ? `<li class="note">+ ${v.products.length - 10} more</li>` : ""}</ul>` : ""}
+    ${v.versions.length ? "" : `<p class="note">No version range published for this CVE.</p>`}
 
-    ${v.articles.length ? `<h4>RÉFÉRENCES (${v.articles.length})</h4>
+    ${v.articles.length ? `<h4>REFERENCES (${v.articles.length})</h4>
       <ul class="ref-list">${v.articles.map((r) => `
         <li><a href="${esc(safeUrl(r.url))}" target="_blank" rel="noopener">${esc(r.url)}</a>${(r.tags || []).length ? `<span class="rtag">${esc(r.tags.join(", "))}</span>` : ""}</li>`).join("")}</ul>` : ""}
   `;
@@ -359,9 +323,7 @@ function closeDetail() {
 
 // ------------------------------------------------------------------ recherche NVD à la demande
 // Seule la barre de recherche interroge la NVD, sur la profondeur choisie dans le menu
-// « Recherche sur… » (6 mois par défaut). Les filtres ne font que filtrer ce qui est déjà en base.
-const DEPTHS = { 30: "1 mois", 90: "3 mois", 180: "6 mois", 365: "1 an", 730: "2 ans", 1095: "3 ans" };
-const DEFAULT_DEPTH = "30";
+// « Recherche sur… ». Les filtres ne font que filtrer ce qui est déjà en base.
 let remoteProgressTimer;
 
 async function searchRemote(payload, label, url = "/api/search-nvd") {
@@ -370,7 +332,7 @@ async function searchRemote(payload, label, url = "/api/search-nvd") {
   clearTimeout(remoteFadeTimer);
   el.className = "remote";
   const waiting = (extra = "") =>
-    `<span class="spinner"></span>NVD : recherche « ${esc(label)} » sur ${DEPTHS[state.depth]}…${extra}`;
+    `<span class="spinner"></span>NVD: searching “${esc(label)}” over ${DEPTHS[state.depth]}…${extra}`;
   el.innerHTML = waiting();
   // Les résultats arrivent page par page : on affiche la progression et on rafraîchit la liste
   clearInterval(remoteProgressTimer);
@@ -380,8 +342,8 @@ async function searchRemote(payload, label, url = "/api/search-nvd") {
       const s = await (await fetch("/api/status")).json();
       const pages = Object.values(s.searches || {})[0];
       const m = (s.searches || {}).magic;
-      if (m) el.innerHTML = waiting(` (techno ${esc(m)})`);
-      else if (pages === "GitHub") el.innerHTML = waiting(" (recherche du surnom sur GitHub)");
+      if (m) el.innerHTML = waiting(` (technology ${esc(m)})`);
+      else if (pages === "GitHub") el.innerHTML = waiting(" (looking up the nickname on GitHub)");
       else if (pages && pages !== "1/1") el.innerHTML = waiting(` (${esc(pages)})`);
       if (state.view !== "trending") loadList();
     } catch { /* ignoré */ }
@@ -396,20 +358,20 @@ async function searchRemote(payload, label, url = "/api/search-nvd") {
     if (seq !== remoteSeq) return;  // une recherche plus récente a pris le relais
     if (!res.ok) {
       el.className = "remote error";
-      el.textContent = `${data.error || "Recherche NVD en échec"}`;
+      el.textContent = `${data.error || "NVD search failed"}`;
       return;
     }
     if (data.cached) { el.textContent = ""; return; }
-    const n = data.added, plural = n > 1 ? "s" : "";
+    const n = data.added;
     el.className = data.partial ? "remote error" : "remote done";
     // Une recherche partielle affiche quand même ce qui a été récupéré : rien n'est perdu
     el.textContent = data.partial
-      ? `NVD partiellement indisponible : ${n} vulnérabilité${plural} ajoutée${plural}, relancez pour compléter`
-      : n ? `+ ${n} vulnérabilité${plural} ajoutée${plural} depuis la NVD`
-          : "NVD : rien de nouveau";
+      ? `NVD partially unavailable: ${n} vulnerabilit${n > 1 ? "ies" : "y"} added, run again to complete`
+      : n ? `+ ${n} vulnerabilit${n > 1 ? "ies" : "y"} added from the NVD`
+          : "NVD: nothing new";
     if (data.fetched && state.view !== "trending") loadList();
   } catch {
-    if (seq === remoteSeq) { el.className = "remote error"; el.textContent = "Recherche NVD en échec"; }
+    if (seq === remoteSeq) { el.className = "remote error"; el.textContent = "NVD search failed"; }
   } finally {
     if (seq === remoteSeq) clearInterval(remoteProgressTimer);  // fin du suivi de progression
   }
@@ -420,8 +382,16 @@ async function searchRemote(payload, label, url = "/api/search-nvd") {
 // (magic filter ou texte) et aligne la fenêtre de la liste. Sans recherche active, ce n'est
 // qu'une préférence : on ne touche pas à la période de la liste.
 function applyDepthChange() {
-  if (!state.magic && state.q.length < 3) return;
+  // Unique contrôle de période. Sur l'accueil, il redéfinit la fenêtre des PoC trending.
+  if (state.view === "trending") {
+    loadTrending();
+    return;
+  }
   state.days = state.depth;
+  if (!state.magic && state.q.length < 3) {
+    applyFilters();
+    return;
+  }
   applyFilters();
   if (state.magic) {
     searchRemote({ days: parseInt(state.depth, 10) }, state.magic,
@@ -436,12 +406,9 @@ function applyDepthChange() {
 // principal : on évite qu'un filtre oublié masque les résultats.
 function resetForNewSearch() {
   state.poc = DEFAULTS.poc;
+  state.strict = DEFAULTS.strict;
   state.severity.clear();
-  state.tags.clear();
-  state.product = DEFAULTS.product;
-  state.version = DEFAULTS.version;
   state.magic = DEFAULTS.magic;
-  state.dateField = DEFAULTS.dateField;
   state.depth = DEFAULT_DEPTH;
   store.set("search-depth", state.depth);
   state.days = state.depth;
@@ -483,13 +450,13 @@ function renderMagic() {
       ${open ? `
       <div class="magic-body">
         <div class="chips">${f.terms.map((t) => `
-          <span class="chip">${esc(t)}<button class="chip-x" data-term="${esc(t)}" title="Retirer ${esc(t)}">×</button></span>`).join("")
-          || '<span class="hint">Aucune techno pour l\'instant.</span>'}</div>
-        <form class="magic-add" autocomplete="off"><input class="field" name="term" placeholder="+ Ajouter une techno (ex : ADCS, SCCM…)" maxlength="100"></form>
-        <button class="link magic-delete" type="button">Supprimer ce magic filter</button>
+          <span class="chip">${esc(t)}<button class="chip-x" data-term="${esc(t)}" title="Remove ${esc(t)}">×</button></span>`).join("")
+          || '<span class="hint">No technology yet.</span>'}</div>
+        <form class="magic-add" autocomplete="off"><input class="field" name="term" placeholder="+ Add a technology (e.g. ADCS, SCCM…)" maxlength="100"></form>
+        <button class="link magic-delete" type="button">Delete this magic filter</button>
       </div>` : ""}
     </div>`;
-  }).join("") || '<p class="hint">Aucun magic filter.</p>';
+  }).join("") || '<p class="hint">No magic filter.</p>';
 }
 
 // Bouton « + Ajouter « nginx » à un magic filter » visible pendant une recherche
@@ -497,10 +464,10 @@ function renderAddMagic() {
   const show = !!state.q && state.view !== "trending";
   $("#add-magic").hidden = !show;
   if (!show) return;
-  $("#btn-add-magic").textContent = `+ Ajouter « ${state.q} » à un magic filter`;
+  $("#btn-add-magic").textContent = `+ Add “${state.q}” to a magic filter`;
   $("#f-add-magic").innerHTML = magicFilters.map((f) => {
     const has = f.terms.some((t) => t.toLowerCase() === state.q.toLowerCase());
-    return `<button class="opt${has ? " active" : ""}" data-name="${esc(f.name)}" ${has ? "disabled" : ""}>${esc(f.name)}${has ? " (déjà présent)" : ""}</button>`;
+    return `<button class="opt${has ? " active" : ""}" data-name="${esc(f.name)}" ${has ? "disabled" : ""}>${esc(f.name)}${has ? " (already there)" : ""}</button>`;
   }).join("") + '<button class="opt new" data-new="1">+ Nouveau magic filter…</button>';
 }
 
@@ -533,7 +500,7 @@ function bindMagic() {
       await magicApi(magicPath(name) + "/terms", "POST", { remove: e.target.closest(".chip-x").dataset.term });
       if (state.magic === name) loadList();
     } else if (e.target.closest(".magic-delete")) {
-      if (!confirm(`Supprimer le magic filter « ${name} » ?`)) return;
+      if (!confirm(`Delete the magic filter “${name}”?`)) return;
       if (state.magic === name) state.magic = "";
       await magicApi(magicPath(name), "DELETE");
       applyFilters();
@@ -563,15 +530,14 @@ function bindMagic() {
   $("#f-add-magic").addEventListener("click", async (e) => {
     const b = e.target.closest("button"); if (!b || b.disabled) return;
     setMenu("addmagic", false);
-    if (b.dataset.new) {  // ouvre le menu sur la création d'un filtre
+    if (b.dataset.new) {  // ouvre le panneau des magic filters sur la création
       e.stopPropagation();  // sinon le clic « hors du menu » le refermerait aussitôt
-      setSidebarOpen(true);
-      $("#g-magic").open = true;
+      setMenu("magic", true);
       $("#magic-new input").focus();
       return;
     }
     await magicApi(magicPath(b.dataset.name) + "/terms", "POST", { add: state.q });
-    flash(`« ${state.q} » ajouté à ${b.dataset.name}`);
+    flash(`“${state.q}” added to ${b.dataset.name}`);
   });
 }
 
@@ -585,11 +551,11 @@ function renderKey() {
   $("#key-remove").hidden = nvdKey.source !== "interface";
   const el = $("#key-status");
   if (!nvdKey.set) {
-    el.textContent = "Aucune clé : recherches limitées à 5 requêtes / 30 s.";
+    el.textContent = "No key: searches limited to 5 requests / 30 s.";
   } else if (nvdKey.source === "environnement") {
-    el.textContent = `Clé fournie par l'environnement (${nvdKey.hint}).`;
+    el.textContent = `Key provided by the environment (${nvdKey.hint}).`;
   } else {
-    el.textContent = `Clé active (${nvdKey.hint}).`;
+    el.textContent = `Key active (${nvdKey.hint}).`;
   }
 }
 
@@ -607,18 +573,18 @@ function bindKey() {
     const key = input.value.trim();
     if (!key) return;
     const el = $("#key-status");
-    el.textContent = "Vérification auprès de la NVD…";
+    el.textContent = "Checking with the NVD…";
     try {
       const res = await fetch("/api/settings/nvd-key", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ key }),
       });
       const data = await res.json();
-      if (!res.ok) { el.textContent = data.error || "Clé refusée"; return; }
+      if (!res.ok) { el.textContent = data.error || "Key rejected"; return; }
       nvdKey = data.nvd_key;
       input.value = "";
       renderKey();
-      flash("Clé NVD enregistrée : recherches accélérées");
+      flash("NVD key saved: searches sped up");
     } catch {
       el.textContent = "Enregistrement impossible";
     }
@@ -632,51 +598,17 @@ function bindKey() {
 }
 
 // ------------------------------------------------------------------ menus déroulants (Tri, profondeur)
-const MENUS = { sort: ["#btn-sort", "#f-sort"], depth: ["#btn-depth", "#f-depth"], addmagic: ["#btn-add-magic", "#f-add-magic"] };
+const MENUS = {
+  sort: ["#btn-sort", "#f-sort"], depth: ["#btn-depth", "#f-depth"],
+  severity: ["#btn-severity", "#f-severity"], magic: ["#btn-magic", "#magic-panel"],
+  key: ["#btn-key", "#key-panel"], addmagic: ["#btn-add-magic", "#f-add-magic"],
+};
 function setMenu(name, open) {
   for (const [key, [btn, list]] of Object.entries(MENUS)) {
     const on = key === name && open;
     $(list).hidden = !on;
     $(btn).setAttribute("aria-expanded", String(on));
   }
-}
-
-// ------------------------------------------------------------------ menu latéral
-function setSidebarWidth(w) {
-  w = Math.round(Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, w)));
-  $("#layout").style.setProperty("--sidebar-w", w + "px");
-  return w;
-}
-
-function setSidebarOpen(open) {
-  $("#layout").classList.toggle("collapsed", !open);
-  $("#btn-sidebar").setAttribute("aria-expanded", String(open));
-  store.set("sidebar-open", open ? "1" : "0");
-}
-const toggleSidebar = () => setSidebarOpen($("#layout").classList.contains("collapsed"));
-
-function initSidebar() {
-  setSidebarWidth(parseInt(store.get("sidebar-width"), 10) || SIDEBAR.default);
-  setSidebarOpen(store.get("sidebar-open") === "1");  // masqué par défaut
-  $("#btn-sidebar").addEventListener("click", toggleSidebar);
-
-  const resizer = $("#resizer");
-  resizer.addEventListener("pointerdown", (e) => {
-    e.preventDefault();
-    resizer.setPointerCapture(e.pointerId);
-    $("#layout").classList.add("resizing");
-    const left = $("#sidebar").getBoundingClientRect().left;
-    const move = (ev) => setSidebarWidth(ev.clientX - left);
-    const up = (ev) => {
-      resizer.removeEventListener("pointermove", move);
-      resizer.removeEventListener("pointerup", up);
-      $("#layout").classList.remove("resizing");
-      store.set("sidebar-width", setSidebarWidth(ev.clientX - left));
-    };
-    resizer.addEventListener("pointermove", move);
-    resizer.addEventListener("pointerup", up);
-  });
-  resizer.addEventListener("dblclick", () => store.set("sidebar-width", setSidebarWidth(SIDEBAR.default)));
 }
 
 // ------------------------------------------------------------------ statut de mise à jour
@@ -689,11 +621,11 @@ async function pollStatus() {
     if (s.running) {
       el.innerHTML = `<span class="spinner"></span>${esc(s.message)}`;
     } else if (s.error) {
-      el.innerHTML = `<span class="error" title="${esc(s.error)}">Échec de la mise à jour</span>`;
+      el.innerHTML = `<span class="error" title="${esc(s.error)}">Update failed</span>`;
     } else {
       el.textContent = s.last_update
-        ? `MAJ ${new Date(s.last_update).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })}`
-        : "Aucune donnée";
+        ? `Updated ${new Date(s.last_update).toLocaleString("en-GB", { dateStyle: "short", timeStyle: "short" })}`
+        : "No data";
     }
     if (wasUpdating && !s.running && state.view !== "trending") loadList();
     wasUpdating = s.running;
@@ -713,34 +645,20 @@ function bind() {
     applyFilters();
     remoteSearchQuery();
   }, 300));
-  $("#f-product").addEventListener("input", debounce((e) => {
-    state.product = e.target.value.trim();
-    applyFilters();
-  }, 500));
-  $("#f-version").addEventListener("input", debounce((e) => {
-    state.version = e.target.value.trim();
-    applyFilters();
-  }, 400));
   $("#brand").addEventListener("click", () => setView("trending"));
-  $$(".nav-item").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
+  // Le cœur bascule entre les favoris et l'accueil
+  $("#btn-likes").addEventListener("click", () => setView(state.view === "likes" ? "trending" : "likes"));
 
   $("#f-poc").addEventListener("click", () => { state.poc = !state.poc; applyFilters(); });
-  $("#f-tag-all").addEventListener("click", () => {
-    state.tagMode = state.tagMode === "all" ? "any" : "all"; applyFilters();
-  });
-  $("#f-datefield").addEventListener("click", (e) => {
-    const b = e.target.closest("button"); if (!b) return;
-    state.dateField = b.dataset.v; applyFilters();
-  });
-  $("#f-days").addEventListener("click", (e) => {
-    const b = e.target.closest("button"); if (!b) return;
-    state.days = b.dataset.v; applyFilters();
-  });
+  $("#f-strict").addEventListener("click", () => { state.strict = !state.strict; applyFilters(); });
   $("#f-severity").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
     state.severity.has(b.dataset.v) ? state.severity.delete(b.dataset.v) : state.severity.add(b.dataset.v);
     applyFilters();
   });
+  $("#btn-severity").addEventListener("click", () => setMenu("severity", $("#f-severity").hidden));
+  $("#btn-magic").addEventListener("click", () => setMenu("magic", $("#magic-panel").hidden));
+  $("#btn-key").addEventListener("click", () => setMenu("key", $("#key-panel").hidden));
   $("#btn-sort").addEventListener("click", () => setMenu("sort", $("#f-sort").hidden));
   $("#f-sort").addEventListener("click", (e) => {
     const b = e.target.closest("button"); if (!b) return;
@@ -757,22 +675,8 @@ function bind() {
     syncControls();
     applyDepthChange();
   });
-  $("#tag-list").addEventListener("click", (e) => {
-    const b = e.target.closest("button[data-tag]"); if (!b) return;
-    const t = b.dataset.tag;
-    state.tags.has(t) ? state.tags.delete(t) : state.tags.add(t);
-    applyFilters();
-  });
-  $("#tag-search").addEventListener("input", renderTags);
-  $("#tag-more").addEventListener("click", () => {
-    tagsExpanded = !tagsExpanded;
-    if (!tagsExpanded) $("#tag-search").value = "";
-    renderTags();
-    if (tagsExpanded) $("#tag-search").focus();
-  });
-
   $("#btn-reset").addEventListener("click", () => {
-    Object.assign(state, DEFAULTS, { severity: new Set(), tags: new Set(), page: 1 });
+    Object.assign(state, DEFAULTS, { severity: new Set(), page: 1 });
     render();
   });
 
@@ -797,16 +701,20 @@ function bind() {
   document.addEventListener("click", (e) => {
     // Un clic en dehors du menu (et de son bouton / sa poignée) le referme.
     // composedPath() est figé au moment du clic : fiable même si l'élément cliqué est re-rendu.
+    // composedPath() est figé au moment du clic : fiable même si l'élément est re-rendu
     const path = e.composedPath();
-    if (!$$(".sort-menu").length || ![...$$(".sort-menu")].some((m) => path.includes(m))) setMenu(null, false);
-    const inMenu = [$("#sidebar"), $("#btn-sidebar"), $("#resizer")].some((el) => path.includes(el));
-    if (!inMenu && !$("#layout").classList.contains("collapsed")) setSidebarOpen(false);
+    if (![...$$(".menu-wrap")].some((m) => path.includes(m))) setMenu(null, false);
 
     const heart = e.target.closest(".heart");
     if (heart) { e.stopPropagation(); toggleLike(heart); return; }
     if (e.target.closest("a")) return;
     const card = e.target.closest(".card");
-    if (card) openDetail(card.dataset.id);
+    if (!card) return;
+    if (card.dataset.href) {            // carte d'article : on ouvre l'article
+      window.open(card.dataset.href, "_blank", "noopener");
+    } else if (card.dataset.id) {       // carte de CVE : on ouvre le détail
+      openDetail(card.dataset.id);
+    }
   });
   $("#drawer-close").addEventListener("click", closeDetail);
   $("#drawer-backdrop").addEventListener("click", closeDetail);
@@ -816,7 +724,6 @@ function bind() {
     if (e.key === "Enter" && document.activeElement.classList.contains("card")) openDetail(document.activeElement.dataset.id);
     if (typing) return;
     if (e.key === "/") { e.preventDefault(); $("#search").focus(); }
-    if (e.key === "[") toggleSidebar();
   });
 
   $("#btn-update").addEventListener("click", async () => {
@@ -827,12 +734,8 @@ function bind() {
 }
 
 readUrl();
-$("#g-magic").open = !!state.magic;
-state.depth = DEPTHS[store.get("search-depth")] ? store.get("search-depth") : DEFAULT_DEPTH;
-// Les sections repliables contenant un filtre actif sont ouvertes au chargement
-$("#g-severity").open = state.severity.size > 0;
-$("#g-component").open = state.tags.size > 0 || !!state.product || !!state.version;
-initSidebar();
+state.depth = state.view === "trending" ? TRENDING_DEPTH
+  : (DEPTHS[store.get("search-depth")] ? store.get("search-depth") : DEFAULT_DEPTH);
 bind();
 bindMagic();
 bindKey();

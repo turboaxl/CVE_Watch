@@ -127,10 +127,36 @@ def search_terms(tag: str) -> list[str]:
     return SEARCH_TERMS.get(tag, [tag])
 
 
+# Noms commerciaux et abréviations courants qui ne correspondent à aucun nom de tag.
+# Sans cela, chercher « bigip » part en texte libre sur un mot que les descriptions NVD
+# n'emploient pas (elles écrivent « BIG-IP »), et ne ramène presque rien.
+TAG_ALIASES = {
+    "bigip": "F5", "big-ip": "F5", "big ip": "F5", "bigiq": "F5", "big-iq": "F5",
+    "f5 bigip": "F5", "f5 big-ip": "F5", "f5 big ip": "F5", "f5 networks": "F5",
+    "netscaler": "Citrix", "citrix adc": "Citrix", "xenapp": "Citrix",
+    "esxi": "VMware", "vcenter": "VMware", "vsphere": "VMware",
+    "rhel": "Red Hat", "red hat enterprise linux": "Red Hat",
+    "pan-os": "Palo Alto", "panos": "Palo Alto", "globalprotect": "Palo Alto",
+    "fortigate": "Fortinet", "fortios": "Fortinet", "fortiweb": "Fortinet",
+    "fortimanager": "Fortinet", "fortinac": "Fortinet",
+    "connect secure": "Ivanti", "pulse secure": "Ivanti",
+    "adcs": "Active Directory", "ad cs": "Active Directory", "ldaps": "LDAP",
+    "sccm": "Configuration Manager" if "Configuration Manager" in TAGS else "Windows",
+    "iis": "IIS", "owa": "Exchange", "o365": "Office", "m365": "Office",
+    "routeros": "MikroTik", "junos": "Juniper", "sonicos": "SonicWall",
+    "esxi host": "VMware", "wsus": "Windows",
+}
+
+
 def tag_for(term: str):
-    """Tag dont le nom correspond au terme tapé (« windows » -> « Windows »), sinon None."""
-    t = term.strip().lower()
-    return next((tag for tag in TAGS if tag.lower() == t), None)
+    """Tag correspondant au terme tapé : par son nom (« windows » -> « Windows »)
+    ou par un nom commercial connu (« bigip » -> « F5 »). Sinon None."""
+    t = " ".join(term.strip().lower().split())
+    exact = next((tag for tag in TAGS if tag.lower() == t), None)
+    if exact:
+        return exact
+    alias = TAG_ALIASES.get(t) or TAG_ALIASES.get(t.replace(" ", "-"))
+    return alias if alias in TAGS else None
 
 
 # Tags « plateforme » : une techno mainstream est citée dans une foule de descriptions sans être
@@ -149,6 +175,17 @@ PRODUCT_SCOPED = {
 # Windows », « Apache Lounge Windows »…). Sert aussi de garde-fou dans le repli sur la
 # description, quand la NVD n'a pas encore publié de produit affecté.
 PRODUCT_VENDOR = {
+    # Éditeur réel d'une techno, quand il ne porte pas le même nom qu'elle. Sert au calcul des
+    # tags de plateforme (ci-dessus) et à la recherche stricte, qui exige que la techno soit le
+    # produit vulnérable : sans cela « nginx » (édité par F5) ne sortirait rien en strict.
+    "Joomla": r"joomla!|joomla",
+    "Nginx": r"f5|nginx",
+    "MySQL": r"oracle|mysql",
+    "Java": r"oracle",
+    "Chrome": r"google",
+    "Firefox": r"mozilla",
+    "Exchange": r"microsoft", "Office": r"microsoft", "IIS": r"microsoft",
+    "SharePoint": r"microsoft", "MSSQL": r"microsoft", "Hyper-V": r"microsoft",
     "Windows": r"microsoft",
     "macOS": r"apple",
     "Apple iOS": r"apple",

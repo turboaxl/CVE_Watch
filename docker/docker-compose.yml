@@ -1,21 +1,21 @@
-# Lancement : docker compose -f docker/docker-compose.yml up -d --build
+# Start with: docker compose -f docker/docker-compose.yml up -d --build
 services:
   veille:
     build:
-      context: ..                 # la racine du projet, pas ce dossier
+      context: ..                 # the project root, not this folder
       dockerfile: docker/Dockerfile
     image: veille-cve:latest
     container_name: veille-cve
-    # Écoute uniquement en local : l'application n'a aucune authentification.
-    # Pour l'exposer sur le réseau, remplacer par "6060:6060" en connaissance de cause.
+    # Listens locally only: the application has no authentication at all.
+    # To expose it on the network, replace with "6060:6060", knowingly.
     ports:
       - "127.0.0.1:6060:6060"
     volumes:
-      - veille-data:/app/data     # base SQLite : survit aux reconstructions
+      - veille-data:/app/data     # SQLite database: survives rebuilds
     environment:
-      VEILLE_DAYS: "5"            # historique conservé, en jours
-      # NVD_API_KEY: ""           # recherches ~8x plus rapides
-      # GITHUB_TOKEN: ""          # évite le rate-limit GitHub (trending)
+      VEILLE_DAYS: "5"            # history kept, in days
+      # NVD_API_KEY: ""           # searches ~8x faster
+      # GITHUB_TOKEN: ""          # avoids the GitHub rate limit (trending)
       TZ: Europe/Paris
     restart: unless-stopped
 

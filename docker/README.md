@@ -1,33 +1,33 @@
-# Veille CVE — déploiement Docker
+# CVE Watch — Docker deployment
 
-Image de ~75 Mo, sans compilateur ni cache de build. Première construction ~20 s,
-reconstruction après modification du code < 1 s.
+~75 MB image, no compiler and no build cache inside. First build ~20 s,
+rebuild after a code change < 1 s.
 
-## Prérequis
+## Requirements
 
-Docker 20.10+ (BuildKit activé par défaut) et le plugin Compose.
+Docker 20.10+ (BuildKit on by default) and the Compose plugin.
 
 ```bash
 docker --version && docker compose version
 ```
 
-## Démarrage
+## Start
 
-Depuis la **racine du projet** (pas depuis ce dossier) :
+From the **project root** (not from this folder):
 
 ```bash
 docker compose -f docker/docker-compose.yml up -d --build
 ```
 
-Puis ouvrir http://127.0.0.1:6060
+Then open http://127.0.0.1:6060
 
-Au premier démarrage, l'application télécharge les CVE en arrière-plan (~1 min) :
-l'interface est utilisable immédiatement, la progression s'affiche en haut à droite.
+On first start, the application downloads the CVEs in the background (~1 min):
+the interface is usable right away, and progress is shown in the top right.
 
-## Sans Compose
+## Without Compose
 
 ```bash
-# depuis la racine du projet
+# from the project root
 docker build -f docker/Dockerfile -t veille-cve .
 
 docker run -d --name veille-cve \
@@ -36,89 +36,89 @@ docker run -d --name veille-cve \
   veille-cve
 ```
 
-## Mettre à jour après une modification du code
+## Updating after a code change
 
 ```bash
-# depuis la racine du projet
+# from the project root
 docker compose -f docker/docker-compose.yml up -d --build
 ```
 
-Compose reconstruit l'image et recrée le conteneur **uniquement si l'image a changé**.
-Grâce à l'ordre des couches, seule la copie du code est refaite : moins d'une seconde.
-Le volume de données n'est pas touché.
+Compose rebuilds the image and recreates the container **only if the image changed**.
+Thanks to the layer order, only the code copy is redone: under a second.
+The data volume is left untouched.
 
-Si rien ne semble pris en compte :
+If nothing seems to be picked up:
 
 ```bash
-# vérifier que le conteneur tourne bien sur l'image fraîche
+# check the container really runs the fresh image
 docker inspect -f '{{.Image}}' veille-cve
-docker images -q veille-cve:latest          # les deux doivent correspondre
+docker images -q veille-cve:latest          # both must match
 
-# forcer la recréation du conteneur
+# force the container to be recreated
 docker compose -f docker/docker-compose.yml up -d --build --force-recreate
 
-# reconstruire en ignorant complètement le cache
+# rebuild ignoring the cache entirely
 docker compose -f docker/docker-compose.yml build --no-cache
 docker compose -f docker/docker-compose.yml up -d
 ```
 
 ## Options
 
-À régler dans `docker-compose.yml` (section `environment`) ou avec `-e` :
+Set them in `docker-compose.yml` (the `environment` section) or with `-e`:
 
-| Variable | Défaut | Rôle |
+| Variable | Default | Role |
 |---|---|---|
-| `VEILLE_DAYS` | `5` | Historique conservé, en jours |
-| `NVD_API_KEY` | – | Clé NVD [gratuite](https://nvd.nist.gov/developers/request-an-api-key) : recherches ~8× plus rapides |
-| `GITHUB_TOKEN` | – | Évite le rate-limit GitHub (page Trending) |
-| `VEILLE_PORT` | `6060` | Port **interne** au conteneur ; pour changer le port exposé, modifier `ports:` |
+| `VEILLE_DAYS` | `5` | History kept, in days |
+| `NVD_API_KEY` | – | [Free](https://nvd.nist.gov/developers/request-an-api-key) NVD key: searches ~8× faster |
+| `GITHUB_TOKEN` | – | Avoids the GitHub rate limit (Trending page) |
+| `VEILLE_PORT` | `6060` | Port **inside** the container; to change the published port, edit `ports:` |
 
-`VEILLE_HOST` vaut `0.0.0.0` dans l'image (indispensable pour sortir du conteneur).
-L'exposition réelle est contrôlée par `ports:`, pas par cette variable.
+`VEILLE_HOST` is `0.0.0.0` in the image (required to reach the app from outside the container).
+What is actually exposed is controlled by `ports:`, not by this variable.
 
-## Commandes utiles
+## Handy commands
 
 ```bash
-docker compose -f docker/docker-compose.yml logs -f      # suivre les logs
-docker compose -f docker/docker-compose.yml restart      # relancer (met à jour les CVE du jour)
-docker compose -f docker/docker-compose.yml up -d --build # reconstruire après modification du code
-docker compose -f docker/docker-compose.yml down         # arrêter (le volume est conservé)
-docker compose -f docker/docker-compose.yml down -v      # arrêter ET supprimer les données
+docker compose -f docker/docker-compose.yml logs -f       # follow the logs
+docker compose -f docker/docker-compose.yml restart        # restart (refreshes today's CVEs)
+docker compose -f docker/docker-compose.yml up -d --build  # rebuild after a code change
+docker compose -f docker/docker-compose.yml down           # stop (the volume is kept)
+docker compose -f docker/docker-compose.yml down -v        # stop AND delete the data
 ```
 
-## Données
+## Data
 
-La base SQLite vit dans le volume nommé `docker_veille-data`, monté sur `/app/data`.
-Elle survit aux `down`, aux reconstructions et aux changements de version.
+The SQLite database lives in the named volume `docker_veille-data`, mounted at `/app/data`.
+It survives `down`, rebuilds and version changes.
 
 ```bash
-# sauvegarde
+# backup
 docker run --rm -v docker_veille-data:/data -v "$PWD":/out alpine \
   tar czf /out/veille-data.tar.gz -C /data .
 ```
 
-Un volume **nommé** est recommandé : avec un bind mount (`-v ./data:/app/data`),
-le conteneur tourne sans privilèges (uid 100) et peut ne pas avoir le droit
-d'écrire dans le dossier de l'hôte.
+A **named** volume is recommended: with a bind mount (`-v ./data:/app/data`),
+the container runs unprivileged (uid 100) and may not be allowed to write
+into the host folder.
 
-## Sécurité
+## Security
 
-- Le port est publié sur `127.0.0.1` uniquement : l'application n'a **aucune
-  authentification**. Ne la publiez sur le réseau qu'en connaissance de cause.
-- Le conteneur tourne sous un utilisateur non privilégié (`veille`, uid 100).
-- Les recherches sont envoyées à la NVD et à GitHub : à garder en tête en mission.
+- The port is published on `127.0.0.1` only: the application has **no
+  authentication**. Only expose it on the network knowingly.
+- The container runs as an unprivileged user (`veille`, uid 100).
+- Searches are sent to the NVD and to GitHub: worth keeping in mind on an engagement.
 
-## Choix techniques
+## Design choices
 
-- **Alpine** : `ijson` publie des roues `musllinux`, donc aucune compilation n'est
-  nécessaire malgré son extension C. Cela évite d'embarquer gcc.
-- **Deux étages** : les dépendances sont installées dans un virtualenv jetable ;
-  seul le virtualenv terminé est recopié. Ni pip, ni cache dans l'image finale.
-- **Ordre des couches** : `requirements.txt` est copié et installé avant le code,
-  donc une modification du code ne réinstalle pas les dépendances.
-- **Cache pip monté** (`--mount=type=cache`) : les reconstructions ne retéléchargent rien.
-- **`.dockerignore`** (à la racine du projet, pas ici — Docker ne le lit que dans le
-  contexte de build) : exclut `data/` (~120 Mo) et `.venv/`, le contexte envoyé au
-  démon se limite au code.
-- **Serveur intégré de Flask**, mono-processus : le thread de mise à jour en arrière-plan
-  doit rester unique. Un serveur multi-worker lancerait plusieurs mises à jour concurrentes.
+- **Alpine**: `ijson` ships `musllinux` wheels, so nothing has to be compiled
+  despite its C extension. That avoids shipping gcc.
+- **Two stages**: dependencies are installed into a throwaway virtualenv;
+  only the finished virtualenv is copied over. No pip and no cache in the final image.
+- **Layer order**: `requirements.txt` is copied and installed before the code,
+  so a code change does not reinstall the dependencies.
+- **Mounted pip cache** (`--mount=type=cache`): rebuilds re-download nothing.
+- **`.dockerignore`** (at the project root, not here — Docker only reads it from
+  the build context): excludes `data/` (~120 MB) and `.venv/`, so the context sent
+  to the daemon is just the code.
+- **Flask's built-in server**, single process: the background update thread must
+  stay unique. A multi-worker server would start several concurrent updates.

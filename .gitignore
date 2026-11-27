@@ -1,14 +1,14 @@
-# Environnement Python local (recréé par run.sh)
+# Local Python environment (recreated by run.sh)
 .venv/
 
-# Données locales : base SQLite, flux NVD téléchargés, et surtout la clé API NVD
-# saisie dans l'interface. Ne doit jamais être versionné.
+# Local data: SQLite database, downloaded NVD feeds, and above all the NVD API key
+# entered in the interface. Must never be versioned.
 data/
 
-# Artefacts Python
+# Python artefacts
 __pycache__/
 *.py[cod]
 
-# Secrets éventuels
+# Possible secrets
 .env
 *.env

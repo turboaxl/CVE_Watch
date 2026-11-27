@@ -93,7 +93,7 @@ INCREMENTAL_MAX_AGE = timedelta(days=7)    # les flux modified/recent couvrent 8
 FEED_DIR = db.DB_PATH.parent / "feeds"
 
 GITHUB_SEARCH_URL = "https://api.github.com/search/repositories"
-TRENDING_DAYS = 90                       # PoC créés sur les 3 derniers mois
+TRENDING_DAYS = 90                       # période par défaut : PoC créés sur 3 mois
 TRENDING_SIZE = 20
 TRENDING_TTL = timedelta(hours=6)
 TRENDING_CACHE_VERSION = 2               # incrémenté quand la forme des items change
@@ -146,11 +146,11 @@ def _get(url, params=None, headers=None, retries=5, stream=False, timeout=60):
                 return r
             if r.status_code == 404:
                 return None
-            log.warning("HTTP %s sur %s (tentative %d)", r.status_code, url, attempt + 1)
+            log.warning("HTTP %s on %s (attempt %d)", r.status_code, url, attempt + 1)
         except requests.RequestException as e:
-            log.warning("Erreur réseau sur %s : %s", url, e)
+            log.warning("Network error on %s: %s", url, e)
         time.sleep(min(30, 5 * (attempt + 1)))
-    raise RuntimeError(f"Échec de récupération : {url}")
+    raise RuntimeError(f"Failed to fetch: {url}")
 
 
 # --------------------------------------------------------------------------- Flux NVD
@@ -171,15 +171,15 @@ def _download_feed(name, size):
             for chunk in r.iter_content(1 << 20):
                 f.write(chunk)
                 done += len(chunk)
-                status.set(f"NVD {name} : téléchargement {done >> 20}/{max(1, size >> 20)} Mo", quiet=True)
+                status.set(f"NVD {name}: downloading {done >> 20}/{max(1, size >> 20)} MB", quiet=True)
         try:
             with gzip.open(path) as g:
                 while g.read(1 << 24):
                     pass
             return path
         except (OSError, EOFError):
-            log.warning("Flux %s corrompu, nouvel essai", name)
-    raise RuntimeError(f"Flux NVD {name} illisible")
+            log.warning("Feed %s corrupted, retrying", name)
+    raise RuntimeError(f"NVD feed {name} unreadable")
 
 
 def _pick_cvss(metrics):
@@ -305,7 +305,7 @@ def update_nvd(conn):
                     changed.update(row[0] for row, _ in batch)
                     batch.clear()
                 if read % 5000 == 0:
-                    status.set(f"NVD {name} ({i}/{len(feeds)}) : {read:,} CVE lues".replace(",", " "))
+                    status.set(f"NVD {name} ({i}/{len(feeds)}): {read:,} CVEs read".replace(",", " "))
         _write_batch(conn, batch)
         changed.update(row[0] for row, _ in batch)
         _delete_cves(conn, rejected)
@@ -364,7 +364,7 @@ def update_pocs(conn, ids=None):
     Retourne les CVE dont la liste de PoC a changé."""
     report = ids is None
     if report:
-        status.set("PoC-in-GitHub : récupération de l'index…")
+        status.set("PoC-in-GitHub: fetching the index…")
     index = _get_poc_index(max_age=0 if report else 3600)
 
     ours = set(ids) if ids is not None else {r["id"] for r in conn.execute("SELECT id FROM cves")}
@@ -382,7 +382,7 @@ def update_pocs(conn, ids=None):
         for i, res in enumerate(pool.map(fetch, todo), 1):
             results.append(res)
             if report and (i % 20 == 0 or i == len(todo)):
-                status.set(f"PoC-in-GitHub : {i}/{len(todo)} fiches PoC téléchargées")
+                status.set(f"PoC-in-GitHub: {i}/{len(todo)} PoC records downloaded")
     conn.executemany("INSERT OR REPLACE INTO poc_cache(cve_id, sha, repos) VALUES (?,?,?)", results)
     conn.commit()
     return {cid for cid, _, _ in results}
@@ -391,7 +391,7 @@ def update_pocs(conn, ids=None):
 # --------------------------------------------------------------------------- Exploit-DB
 
 def update_exploitdb(conn):
-    status.set("Exploit-DB : téléchargement de l'index…")
+    status.set("Exploit-DB: downloading the index…")
     r = _get(EDB_CSV_URL)
     rows = []
     for row in csv.DictReader(io.StringIO(r.text)):
@@ -451,14 +451,14 @@ def rebuild_pocs(conn, ids):
         for e in edb_by_cve.get(cid, []):
             pocs.append({"name": e["title"], "url": f"https://www.exploit-db.com/exploits/{e['edb_id']}",
                          "description": f"Exploit-DB #{e['edb_id']} · {e['type']} · {e['platform']}"
-                                        + (" · vérifié" if e["verified"] else ""),
+                                        + (" · verified" if e["verified"] else ""),
                          "stars": None, "updated": e["date"], "source": "exploit-db"})
         known = {p["url"].rstrip("/").lower() for p in pocs}
         for ref in refs:
             if _is_exploit_code_ref(ref) and ref["url"].rstrip("/").lower() not in known:
                 known.add(ref["url"].rstrip("/").lower())
                 pocs.append({"name": ref["url"].split("://", 1)[-1], "url": ref["url"],
-                             "description": "Référence NVD taguée « Exploit »", "stars": None,
+                             "description": "NVD reference tagged “Exploit”", "stars": None,
                              "source": "nvd"})
         # Tri : étoiles décroissantes, sources sans étoiles à la fin
         pocs.sort(key=lambda p: (p["stars"] is None, -(p["stars"] or 0)))
@@ -466,13 +466,22 @@ def rebuild_pocs(conn, ids):
         max_stars = max((p["stars"] for p in pocs if p["stars"] is not None), default=-1)
         # Date du PoC le plus récent : permet de filtrer sur l'activité d'exploitation
         poc_date = max((p.get("updated") or "" for p in pocs), default="") or None
-        # Texte de recherche : identifiant, surnoms, description NVD et produits affectés.
-        # Les noms / descriptions des dépôts de PoC sont exclus (bruit : « Windows-friendly checker »…).
-        search = " ".join([cid, *aliases.get(cid, []), row["description"] or "", *products]).lower()
-        updates.append((json.dumps(pocs), int(bool(pocs)), len(pocs), max_stars, poc_date, search, cid))
+        # Deux index de recherche :
+        #  - search_prod : identifiant, surnoms et PRODUITS affectés. C'est le texte qui dit
+        #    « cette techno est le produit vulnérable ».
+        #  - search : idem + la description, qui cite souvent des technos tierces
+        #    (« a jal.sqlite symlink » dans une CVE dont le produit est JAL).
+        # Les noms / descriptions des dépôts de PoC sont exclus des deux (bruit).
+        ident = [cid, *aliases.get(cid, [])]
+        # Entrées séparées par « | » : « %|wordpress% » reconnaît alors l'ÉDITEUR d'un produit,
+        # ce qui distingue WordPress core d'un plugin « … for WordPress ».
+        search_prod = ("|" + "|".join([*ident, *products]) + "|").lower()
+        search = " ".join([*ident, row["description"] or "", *products]).lower()
+        updates.append((json.dumps(pocs), int(bool(pocs)), len(pocs), max_stars, poc_date,
+                        search, search_prod, cid))
 
     conn.executemany("""UPDATE cves SET pocs=?, has_poc=?, poc_count=?, max_stars=?, poc_date=?,
-                        search=? WHERE id=?""", updates)
+                        search=?, search_prod=? WHERE id=?""", updates)
     conn.commit()
 
 
@@ -487,7 +496,7 @@ def retag_if_needed(conn):
     if db.get_meta(conn, "tags_hash") == h:
         return
     total = conn.execute("SELECT COUNT(*) FROM cves").fetchone()[0]
-    log.info("tags.py modifié : recalcul des tags pour %d CVE…", total)
+    log.info("tags.py changed: recomputing tags for %d CVEs…", total)
     rows = conn.execute("SELECT id, description, products FROM cves").fetchall()
     conn.execute("DELETE FROM cve_tags")
     updates, pairs = [], []
@@ -608,14 +617,14 @@ def fetch_cve_record(cve_id):
     try:
         r = _get(CVE_RECORD_URL.format(cve_id=cve_id), retries=2)
     except RuntimeError:
-        log.warning("CVE Program indisponible pour %s", cve_id)
+        log.warning("CVE Program unavailable for %s", cve_id)
         return None
     if not r:
         return None
     try:
         return _record_to_nvd(r.json())
     except (KeyError, TypeError, ValueError) as e:
-        log.warning("Fiche CVE Program inexploitable pour %s : %s", cve_id, e)
+        log.warning("Unusable CVE Program record for %s: %s", cve_id, e)
         return None
 
 
@@ -680,7 +689,7 @@ def search_nvd(conn, term, days=SEARCH_DEFAULT_DAYS, aliases=True, exact=False):
                 run(r, f"{i}/{len(ranges)}")
             except RuntimeError:
                 counts["failed"] += 1
-                log.warning("Plage %d/%d en échec pour « %s », on poursuit", i, len(ranges), term)
+                log.warning("Range %d/%d failed for \"%s\", carrying on", i, len(ranges), term)
 
     try:
         ranges = [] if is_id else _date_ranges(now, days)
@@ -711,7 +720,7 @@ def search_nvd(conn, term, days=SEARCH_DEFAULT_DAYS, aliases=True, exact=False):
                 run_ranges(ranges)
         fetched, added = counts["fetched"], counts["added"]
         if counts["failed"] and not fetched:
-            raise RuntimeError("toutes les plages ont échoué")
+            raise RuntimeError("every date range failed")
 
         # Peu de résultats : le terme est peut-être un surnom (RedSun…) absent de la NVD.
         # On cherche les dépôts GitHub qui le portent et on récupère les CVE qu'ils citent.
@@ -736,7 +745,7 @@ def search_nvd(conn, term, days=SEARCH_DEFAULT_DAYS, aliases=True, exact=False):
             rebuild_pocs(conn, alias_ids)
             fetched += len(alias_ids)
             if alias_ids:
-                log.info("Surnom « %s » -> %s (via GitHub)", term, ", ".join(alias_ids))
+                log.info("Nickname \"%s\" -> %s (via GitHub)", term, ", ".join(alias_ids))
     finally:
         search_progress.pop(key, None)
 
@@ -744,31 +753,34 @@ def search_nvd(conn, term, days=SEARCH_DEFAULT_DAYS, aliases=True, exact=False):
         conn.execute("INSERT OR REPLACE INTO search_cache(term, days, fetched_at) VALUES (?, ?, ?)",
                      (key, days, now.isoformat()))
     conn.commit()
-    log.info("Recherche NVD « %s » (%d j) : %d CVE, %d nouvelles%s", term, days, fetched, added,
-             f" ({counts['failed']} plage(s) en échec)" if counts["failed"] else "")
+    log.info("NVD search \"%s\" (%d d): %d CVEs, %d new%s", term, days, fetched, added,
+             f" ({counts['failed']} range(s) failed)" if counts["failed"] else "")
     return {"fetched": fetched, "added": added, "cached": False, "partial": bool(counts["failed"])}
 
 
 # --------------------------------------------------------------------------- Trending
 
-def get_trending(conn):
-    """Les TRENDING_SIZE CVE dont les PoC GitHub créés sur TRENDING_DAYS jours sont les plus
-    étoilés. Une CVE n'apparaît qu'une fois : ses dépôts sont regroupés sous le plus étoilé.
-    Résultat gardé TRENDING_TTL en base ; en cas d'échec GitHub, l'ancien résultat est renvoyé."""
-    cached = json.loads(db.get_meta(conn, "trending", "null") or "null")
+def get_trending(conn, days=TRENDING_DAYS):
+    """Les TRENDING_SIZE CVE dont les PoC GitHub créés sur `days` jours sont les plus étoilés.
+    Une CVE n'apparaît qu'une fois : ses dépôts sont regroupés sous le plus étoilé.
+    Le cache est propre à chaque période, sinon changer de fenêtre renverrait les résultats
+    d'une autre. Gardé TRENDING_TTL ; en cas d'échec GitHub, l'ancien résultat est renvoyé."""
+    days = max(1, min(int(days), 1095))
+    cache_key = f"trending:{days}"
+    cached = json.loads(db.get_meta(conn, cache_key, "null") or "null")
     if cached and cached.get("v") != TRENDING_CACHE_VERSION:
         cached = None                    # cache d'une version antérieure : on le laisse tomber
     if cached and _utcnow() - datetime.fromisoformat(cached["at"]) < TRENDING_TTL:
         return cached["items"]
 
-    since = (_utcnow() - timedelta(days=TRENDING_DAYS)).strftime("%Y-%m-%d")
+    since = (_utcnow() - timedelta(days=days)).strftime("%Y-%m-%d")
     headers = {"Authorization": f"Bearer {GITHUB_TOKEN}"} if GITHUB_TOKEN else None
     try:
         r = _get(GITHUB_SEARCH_URL, headers=headers, retries=2, params={
             "q": f"CVE- in:name created:>{since}", "sort": "stars", "order": "desc", "per_page": 50})
         repos = r.json().get("items", []) if r else []
     except RuntimeError:
-        log.warning("Recherche GitHub trending en échec")
+        log.warning("Trending GitHub search failed")
         return cached["items"] if cached else []
 
     # GitHub renvoie les dépôts triés par étoiles décroissantes : la première occurrence d'une
@@ -802,7 +814,7 @@ def get_trending(conn):
         "INSERT OR REPLACE INTO github_pocs(cve_id, url, name, description, stars, date) VALUES (?,?,?,?,?,?)",
         [(cid, p["url"], p["name"], p["description"], p["stars"], p["created"])
          for it in items for p in (it, *it["others"]) for cid in p["cve_ids"]])
-    db.set_meta(conn, "trending", json.dumps(
+    db.set_meta(conn, cache_key, json.dumps(
         {"at": _utcnow().isoformat(), "v": TRENDING_CACHE_VERSION, "items": items}))
     conn.commit()
     known = [r[0] for r in conn.execute(
@@ -826,7 +838,7 @@ def prefetch_cves(ids):
                         try:
                             search_nvd(conn, cve_id)
                         except Exception as e:  # noqa: BLE001
-                            log.warning("Préchargement %s en échec : %s", cve_id, e)
+                            log.warning("Prefetch of %s failed: %s", cve_id, e)
         finally:
             _prefetch_lock.release()
     threading.Thread(target=worker, daemon=True).start()
@@ -842,10 +854,10 @@ def run_update():
     try:
         with db.connect() as conn:
             changed = update_nvd(conn)
-            status.set(f"NVD : {len(changed)} CVE insérées/mises à jour")
+            status.set(f"NVD: {len(changed)} CVEs inserted/updated")
             changed |= update_pocs(conn)
             update_exploitdb(conn)
-            status.set("Calcul des PoC…")
+            status.set("Computing PoCs…")
             # + CVE liées à Exploit-DB ou ayant déjà des PoC (leurs sources ont pu changer)
             changed |= {r[0] for r in conn.execute(
                 "SELECT id FROM cves WHERE has_poc = 1 OR id IN (SELECT cve_id FROM exploitdb)")}
@@ -853,12 +865,12 @@ def run_update():
             db.set_meta(conn, "tags_hash", _tags_hash())
             db.set_meta(conn, "last_update", datetime.now().isoformat(timespec="seconds"))
             conn.commit()
-        status.set("Mise à jour terminée")
+        status.set("Update complete")
     except Exception as e:  # noqa: BLE001 — on remonte l'erreur à l'interface
-        log.exception("Échec de la mise à jour")
+        log.exception("Update failed")
         with status.lock:
             status.error = str(e)
-            status.message = "Échec de la mise à jour"
+            status.message = "Update failed"
     finally:
         with status.lock:
             status.running = False
@@ -886,16 +898,16 @@ def backfill_versions():
         # Recherches antérieures au début du rattrapage (celles déjà relues ont un fetched_at plus récent)
         todo = conn.execute("SELECT term, days FROM search_cache WHERE fetched_at < ?", (since,)).fetchall()
         for i, s in enumerate(todo, 1):
-            status.set(f"Versions : relecture des recherches {i}/{len(todo)} ({s['term']})", quiet=True)
+            status.set(f"Versions: replaying searches {i}/{len(todo)} ({s['term']})", quiet=True)
             conn.execute("DELETE FROM search_cache WHERE term = ?", (s["term"],))  # contourne le cache
             conn.commit()
             try:
                 search_nvd(conn, s["term"], s["days"])
             except Exception as e:  # noqa: BLE001
-                log.warning("Rattrapage « %s » en échec : %s", s["term"], e)
+                log.warning("Backfill of \"%s\" failed: %s", s["term"], e)
         db.set_meta(conn, "versions_backfilled", "1")
         conn.commit()
-    log.info("Rattrapage des versions terminé (%d recherches relues)", len(todo))
+    log.info("Version backfill complete (%d searches replayed)", len(todo))
 
 
 def start_update_thread():

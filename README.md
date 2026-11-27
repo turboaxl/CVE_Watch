@@ -1,67 +1,95 @@
-# Veille CVE
+# CVE Watch
 
-Application web locale de veille sur les CVE récentes, orientée pentest.
+Local web app for keeping watch on recent CVEs, aimed at pentesting.
 
-## Installation et lancement (Linux)
+## Install and run (Linux)
 
-### Sans Docker
+### Without Docker
 
-Prérequis : Python 3.9+ avec le module `venv`.
+Requirements: Python 3.9+ with the `venv` module.
 
-Créer un venv, puis :
+Create a venv, then:
 ```bash
-chmod +x run.sh 
-./run.sh      # installe les dépendances au premier lancement puis démarre
+chmod +x run.sh
+./run.sh      # installs the dependencies on first run, then starts
 ```
 
-Ouvrir ensuite http://127.0.0.1:6060 dans un navigateur.
+Then open http://127.0.0.1:6060 in a browser.
 
-### Avec Docker
+### With Docker
 
 ```bash
 docker compose -f docker/docker-compose.yml up -d --build
 ```
 
-Détails et options : [docker/README.md](docker/README.md).
+Details and options: [docker/README.md](docker/README.md).
 
-Au démarrage, si la dernière mise à jour date d'avant aujourd'hui, les données sont rafraîchies
-en arrière-plan (l'interface reste utilisable, la progression s'affiche en haut à droite).
-Le bouton **↻** force un rafraîchissement.
+On startup, if the last update is older than today, the data is refreshed in the
+background (the interface stays usable, progress is shown in the top right).
+The **↻** button forces a refresh.
 
-Le bouton **menu** permet principalement d'appliquer des filtres. 
-Pages : **Trending** (page d'accueil : les 20 CVE aux PoC GitHub les plus étoilés créés ces 3 derniers mois
-— une CVE n'y figure qu'une fois, ses dépôts étant regroupés sous le plus étoilé,rafraîchi toutes les 6 h), 
-**Toutes les vulns**, **Favoris** (les favoris ne sont jamais purgés).
-**Période** : porte au choix sur la **date de publication** de la CVE (défaut).  
+Everything is driven from the top bar, there is no side menu:
+**CVE WATCH** goes back to home · **PoC** only shows vulnerabilities with a public exploit ·
+**Severity**, **Sort** and **Search over…** are dropdowns · then four square buttons:
+**♥** favourites, **wand** magic filters, **key** NVD API key, **↻** update.
 
+Pages: **Trending** (home: the 20 CVEs with the most starred GitHub PoCs; a CVE appears
+only once there, its repositories being grouped under the most starred one; refreshed
+every 6 h) and the **result list**, which appears as soon as a search or a filter is applied.
+The **heart** switches to the favourites (never purged) and back.
 
-Recherche : seule la barre de recherche interroge l'API NVD ; les filtres (sévérité, technos,
-composant, période…) ne font que filtrer ce qui est déjà en base. La profondeur se règle avec
-le menu **Recherche sur…** à côté de **Tri** (1 mois, 3 mois, **6 mois** par défaut, 1, 2 ou 3 ans).
-- Ordres de grandeur sans clé NVD, sur 6 mois : nginx ~7 s, microsoft ~15 s, windows ~35 s.
-- Avec une clé, la recherche est découpée en plages de dates (réponses petites et rapides) :
-  mesuré sur « drupal » / 3 ans, 25 s contre 75 s auparavant, où la requête unique dépassait
-  parfois le délai. Une plage en échec n'annule plus la recherche : les résultats obtenus sont
-  conservés, l'interface signale « NVD partiellement indisponible » et un nouvel essai complète
-  (une recherche partielle n'est pas mise en cache).
+**Single time window**: the **Search over…** menu drives the window of the PoCs shown on
+the home page, the period of the list and the depth queried from the NVD. Landing on the
+home page (or clicking **CVE WATCH**) sets it to **3 months**; starting a new search brings
+it back to **1 month**. The Trending result is cached separately for each period.
 
-**Magic filters** (en bas du menu de gauche) : recherches prédéfinies regroupant plusieurs technos
-selon un scénario de test. Un clic lance la recherche NVD de toutes ses technos et affiche les CVE correspondant à l'une d'elles ; les autres filtres (PoC, sévérité…) s'appliquent
-par-dessus. 
+On a Trending card, the featured repository is the **most starred PoC of the CVE, across all
+sources** — not just the one spotted by the GitHub search, which only sees repositories
+created inside the window. Without that merge, the card announced fewer stars than the
+detail panel for the same vulnerability (php2shell: 1092 on the card against 1999 in the
+detail). The page ranking follows the stars actually displayed.
 
-Par défaut : **Active Directory**, 20 technos clés pour l'élévation de privilèges en environnement
-Active Directory . ~3-4 min au premier
-lancement sans clé NVD (6 mois), puis en cache 12 h.
+Search: only the search bar queries the NVD API; **PoC** and **Severity** merely filter what
+is already in the database. The **Search over…** menu sets both the depth queried from the
+NVD and the period shown in the list (**1 month** by default, up to 3 years).
+The period always refers to the vulnerability's publication date.
+- Rough timings without an NVD key, over 6 months: nginx ~7 s, microsoft ~15 s, windows ~35 s.
+- With a key, the search is split into date ranges (small, fast responses): measured on
+  "drupal" / 3 years, 25 s against 75 s before, where the single request sometimes timed
+  out. A failed range no longer cancels the search: the results obtained are kept, the
+  interface reports "NVD partially unavailable" and running it again completes the set
+  (a partial search is not cached).
 
+**Strict search** (the **Strict** checkbox, next to **PoC**): narrows down to what really
+concerns the technology. The rule adapts to the kind of technology and **never returns an
+empty list**:
 
+| Tier | When | Criterion | Examples |
+|---|---|---|---|
+| 1 | A vendor carries the technology's name | the technology is the **vulnerable product** | wordpress 5744 → 9 (core, without plugins), nginx 41 → 6, joomla 94 → 58 |
+| 2 | No vendor (protocol, service) | the technology is **named up front** in the description, not mentioned in passing | smb 334 → 282, active directory 298 → 97, ldap 67 → 47 |
+| 0 | Neither | the normal result is kept | windows, f5, citrix (already precise) |
 
-## Configuration (variables d'environnement)
+Tier 1 relies on the **vendor** of the affected product: plugins have their author as
+vendor, not the project. When the vendor does not carry the technology's name (nginx is
+published by F5, Windows by Microsoft, Joomla by "Joomla! Project"), the match is declared
+in `PRODUCT_VENDOR` in [tags.py](tags.py). Strict mode also applies to magic filters.
 
-| Variable | Défaut | Rôle |
+**Magic filters** (wand button): predefined searches grouping several technologies to match
+a test scenario. One click runs the NVD search for all of its technologies and shows the
+CVEs matching any one of them; the other filters (PoC, severity…) apply on top.
+
+By default: **Active Directory**, 20 key technologies for privilege escalation in an Active
+Directory environment. ~3-4 min on the first run without an NVD key (6 months), then cached
+for 12 h.
+
+## Configuration (environment variables)
+
+| Variable | Default | Role |
 |---|---|---|
-| `VEILLE_DAYS` | `5` | Historique conservé (jours) |
-| `NVD_API_KEY` | – | Optionnelle ([gratuite](https://nvd.nist.gov/developers/request-an-api-key)) : recherches ~8× plus rapides. Peut aussi être saisie dans le menu (**Clé API NVD**, en bas), auquel cas elle est stockée en base et prime sur cette variable |
-| `GITHUB_TOKEN` | – | Optionnel, évite le rate-limit GitHub |
-| `VEILLE_HOST` / `VEILLE_PORT` | `127.0.0.1` / `6060` | Adresse d'écoute |
+| `VEILLE_DAYS` | `5` | History kept (days) |
+| `NVD_API_KEY` | – | Optional ([free](https://nvd.nist.gov/developers/request-an-api-key)): searches ~8× faster. Can also be entered in the interface (the **key** button), in which case it is stored in the database and takes precedence over this variable |
+| `GITHUB_TOKEN` | – | Optional, avoids the GitHub rate limit |
+| `VEILLE_HOST` / `VEILLE_PORT` | `127.0.0.1` / `6060` | Listen address |
 
-Exemple : `VEILLE_PORT=8080 NVD_API_KEY=xxxx ./run.sh`
+Example: `VEILLE_PORT=8080 NVD_API_KEY=xxxx ./run.sh`

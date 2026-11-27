@@ -1,5 +1,5 @@
-# Doit rester à la racine : Docker ne lit le .dockerignore que dans le contexte de build.
-# Objectif : n'envoyer au démon que le code (~230 Ko) et pas la base (~120 Mo).
+# Must stay at the root: Docker only reads .dockerignore from the build context.
+# Goal: send the daemon the code only (~230 KB), not the database (~120 MB).
 .venv/
 data/
 __pycache__/

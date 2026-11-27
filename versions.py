@@ -55,7 +55,7 @@ def describe(rng):
         return f"= {exact}"
     left = f"{start} {'≤' if start_incl else '<'} " if start else ""
     right = f" {'≤' if end_incl else '<'} {end}" if end else ""
-    return f"{left}v{right}" if (left or right) else "version non précisée"
+    return f"{left}v{right}" if (left or right) else "version not specified"
 
 
 def extract(cve):

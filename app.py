@@ -10,11 +10,20 @@ import db
 import magic
 import updater
 import versions
-from tags import TAGS, search_terms, tag_for
+from tags import PRODUCT_VENDOR, TAGS, search_terms, tag_for
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
+
+
+@app.after_request
+def _no_store(resp):
+    """Les réponses d'API ne doivent jamais être mises en cache par le navigateur :
+    sinon une correction côté serveur reste invisible tant que l'URL est identique."""
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store, max-age=0"
+    return resp
 
 SORTS = {
     "published": "published DESC",
@@ -28,68 +37,120 @@ def _split(arg):
     return [v for v in (request.args.get(arg) or "").split(",") if v]
 
 
-def _same_product(term_tokens, product):
-    """« nginx » correspond à « f5 nginx open source » mais pas à « nginx-proxy-manager »."""
-    tokens = set(product.lower().replace("_", " ").split())
-    return all(t in tokens for t in term_tokens)
+def _vendor_match(needle):
+    """Clause « cet éditeur est exactement <needle> ». Les entrées de search_prod sont
+    encadrées par « | » et de la forme « éditeur produit » : on exige donc un espace ou un
+    « | » juste après, sinon « wordpress » matcherait l'éditeur « wordpresschef »."""
+    return "(search_prod LIKE ? OR search_prod LIKE ?)", [f"%|{needle} %", f"%|{needle}|%"]
 
 
-def _component_ids(conn, product, version=None):
-    """CVE concernant le produit (mots entiers), et si `version` est donnée, dont une plage
-    de versions contient cette version (comparaison faite en Python)."""
-    tokens = product.split()
-    like = f"%{tokens[0]}%"
-    if version:
-        vkey = versions.key(version)
-        rows = conn.execute("""SELECT cve_id, product, exact, start, start_incl, end, end_incl
-                               FROM cve_versions WHERE product LIKE ?""", (like,))
-        return {r["cve_id"] for r in rows if _same_product(tokens, r["product"])
-                and versions.matches((r["exact"], r["start"], r["start_incl"], r["end"], r["end_incl"]), vkey)}
-    ids = {r["cve_id"] for r in conn.execute("SELECT cve_id, product FROM cve_versions WHERE product LIKE ?", (like,))
-           if _same_product(tokens, r["product"])}
-    for r in conn.execute("SELECT id, products FROM cves WHERE lower(products) LIKE ?", (like,)):
-        if any(_same_product(tokens, p) for p in json.loads(r["products"] or "[]")):
-            ids.add(r["id"])
-    return ids
+def _vendor_needles(tag):
+    """Éditeurs dont la présence signifie « cette techno est le produit vulnérable ».
+    PRODUCT_VENDOR quand l'éditeur ne porte pas le nom de la techno (nginx -> f5),
+    sinon le nom du tag et ses termes de recherche."""
+    vendors = PRODUCT_VENDOR.get(tag)
+    if vendors:
+        return sorted({v.strip().lower() for v in vendors.split("|") if v.strip()})
+    return sorted({tag.lower(), *(t.lower() for t in search_terms(tag))})
 
 
-def _term_clause(term):
-    """Clause SQL d'une techno : son tag si elle en porte le nom, sinon l'expression dans le texte."""
+HEAD_CHARS = 160          # « nommée en tête » = dans les premiers caractères de la description
+
+
+def _head_match(needles):
+    """Clause « la techno est nommée en tête de la description », donc la vulnérabilité
+    porte sur elle, plutôt que de la mentionner en passant."""
+    cond = " OR ".join([f"lower(substr(description, 1, {HEAD_CHARS})) LIKE ?"] * len(needles))
+    return f"({cond})", [f"%{n}%" for n in needles]
+
+
+def _strict_needles(term):
+    """(éditeurs, noms) à chercher pour le mode strict."""
     tag = tag_for(term)
+    typed = " ".join(term.lower().split())
     if tag:
-        return "id IN (SELECT cve_id FROM cve_tags WHERE tag = ?)", [tag]
-    return "search LIKE ?", [f"%{' '.join(term.lower().split())}%"]
+        return _vendor_needles(tag), sorted({typed, tag.lower()})
+    return [typed], [typed]
 
 
-def _filters(conn, include_tags=True):
-    """Construit la clause WHERE à partir des paramètres de requête."""
+def strict_tier(conn, term, allow_head=True):
+    """Niveau de resserrement applicable à cette techno :
+      1 — son ÉDITEUR la porte (WordPress, nginx, Windows…) : on isole le produit lui-même ;
+      2 — aucun éditeur ne la porte (SMB, LDAP, Active Directory : ce sont des protocoles),
+          mais elle est nommée en tête de certaines descriptions ;
+      0 — ni l'un ni l'autre : le strict n'apporterait rien, on garde le résultat normal
+          plutôt que d'afficher une liste vide."""
+    vendors, names = _strict_needles(term)
+    base, base_ps = (f"id IN (SELECT cve_id FROM cve_tags WHERE tag = ?)", [tag_for(term)]) \
+        if tag_for(term) else ("1", [])
+    subs = [_vendor_match(v) for v in vendors]
+    clause = " OR ".join(c for c, _ in subs)
+    ps = [p for _, pl in subs for p in pl]
+    if conn.execute(f"SELECT COUNT(*) FROM cves WHERE {base} AND ({clause})", base_ps + ps).fetchone()[0]:
+        return 1
+    if allow_head:
+        clause, ps = _head_match(names)
+        if conn.execute(f"SELECT COUNT(*) FROM cves WHERE {base} AND {clause}", base_ps + ps).fetchone()[0]:
+            return 2
+    return 0
+
+
+def _term_clause(term, strict=0):
+    """Clause SQL d'une techno.
+
+    Par défaut on filtre sur le tag, qui couvre tout l'écosystème : une CVE de plugin
+    WordPress est taguée WordPress bien que le produit vulnérable soit le plugin.
+    En mode strict, la techno doit être le **produit vulnérable** lui-même (WordPress core)."""
+    vendors, names = _strict_needles(term)
+    tag = tag_for(term)
+    clause, params = ("id IN (SELECT cve_id FROM cve_tags WHERE tag = ?)", [tag]) if tag \
+        else ("search LIKE ?", [f"%{' '.join(term.lower().split())}%"])
+    if strict == 1:
+        subs = [_vendor_match(v) for v in vendors]
+        clause += " AND (" + " OR ".join(c for c, _ in subs) + ")"
+        params += [p for _, ps in subs for p in ps]
+    elif strict == 2:
+        sub, ps = _head_match(names)
+        clause += f" AND {sub}"
+        params += ps
+    return f"({clause})", params
+
+
+def _filters(conn, loose=False):
+    """Construit la clause WHERE à partir des paramètres de requête.
+
+    `loose` concerne la recherche en texte libre : par défaut on n'interroge que le produit
+    vulnérable (search_prod), car une description cite souvent des technos tierces — chercher
+    « sqlite » ne doit pas remonter une CVE de l'application JAL qui manipule un fichier
+    .sqlite. Le mode large (description incluse) sert de repli quand le mode strict ne
+    renvoie rien, pour que les termes conceptuels (« ssrf », « deserialization ») marchent."""
     where, params = [], []
     # Magic filter : CVE correspondant à au moins une de ses technos
+    strict = request.args.get("strict") == "1"
     magic_terms = magic.get_terms(conn, request.args.get("magic") or "") if request.args.get("magic") else None
     if magic_terms is not None:
-        clauses = [_term_clause(t) for t in magic_terms]
+        clauses = [_term_clause(t, strict_tier(conn, t) if strict else 0) for t in magic_terms]
         where.append("(" + " OR ".join(c for c, _ in clauses) + ")" if clauses else "0")
         params += [p for _, ps in clauses for p in ps]
-    # Composant / version : le produit vaut par défaut le texte recherché
-    product = " ".join((request.args.get("product") or "").replace("_", " ").lower().split())
-    version = (request.args.get("version") or "").strip()
-    if version and not product:
-        product = " ".join((request.args.get("q") or "").lower().split())
-    if product:
-        conn.execute("CREATE TEMP TABLE IF NOT EXISTS _vids(id TEXT PRIMARY KEY)")
-        conn.execute("DELETE FROM _vids")
-        conn.executemany("INSERT INTO _vids VALUES (?)", [(i,) for i in _component_ids(conn, product, version or None)])
-        where.append("id IN (SELECT id FROM _vids)")
-    q_tag = tag_for(request.args.get("q") or "")
+    q_raw = request.args.get("q") or ""
+    q_tag = tag_for(q_raw)
     if q_tag:
         # Nom de techno tapé (« windows ») : on filtre sur le tag, qui couvre aussi les composants
-        # dont la description ne cite pas la techno (ex. Microsoft Defender)
-        where.append("id IN (SELECT cve_id FROM cve_tags WHERE tag = ?)")
-        params.append(q_tag)
+        # dont la description ne cite pas la techno (ex. Microsoft Defender).
+        # En strict, on exige en plus que la techno soit le produit vulnérable.
+        clause, ps = _term_clause(request.args.get("q"), strict_tier(conn, q_raw) if strict else 0)
+        where.append(clause)
+        params += ps
     else:
-        for token in (request.args.get("q") or "").lower().split():
-            where.append("search LIKE ?")
-            params.append(f"%{token}%")
+        if strict and q_raw.strip() and strict_tier(conn, q_raw, allow_head=False) == 1:
+            clause, ps = _vendor_match(" ".join(q_raw.lower().split()))
+            where.append(clause)
+            params += ps
+        else:
+            column = "search" if loose else "search_prod"
+            for token in (request.args.get("q") or "").lower().split():
+                where.append(f"{column} LIKE ?")
+                params.append(f"%{token}%")
     if request.args.get("poc") == "1":
         where.append("has_poc = 1")
     liked = request.args.get("liked") == "1"
@@ -97,11 +158,9 @@ def _filters(conn, include_tags=True):
         where.append("id IN (SELECT cve_id FROM likes)")
     days = request.args.get("days", type=int)
     q = (request.args.get("q") or "").strip()
-    # La période porte au choix sur la date de publication ou sur celle du PoC le plus récent
-    date_field = "poc_date" if request.args.get("date_field") == "poc" else "published"
     # La période est ignorée pour les favoris et pour une recherche par identifiant
     if days and not liked and not updater.CVE_RE.fullmatch(q):
-        where.append(f"{date_field} >= ?")
+        where.append("published >= ?")
         params.append((datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)).isoformat())
     severities = [s for s in _split("severity") if s in SEVERITIES]
     if severities:
@@ -110,15 +169,6 @@ def _filters(conn, include_tags=True):
             clause = f"({clause} OR severity IS NULL)"
         where.append(clause)
         params += severities
-    if include_tags:
-        tags = _split("tags")
-        if tags:
-            sub = "SELECT cve_id FROM cve_tags WHERE tag IN (%s)" % ",".join("?" * len(tags))
-            params += tags
-            if request.args.get("tag_mode") == "all" and len(tags) > 1:
-                sub += " GROUP BY cve_id HAVING COUNT(*) = ?"
-                params.append(len(tags))
-            where.append(f"id IN ({sub})")
     return (" WHERE " + " AND ".join(where)) if where else "", params
 
 
@@ -133,8 +183,18 @@ def list_cves():
     per_page = min(200, max(10, request.args.get("per_page", 50, type=int)))
     order = SORTS.get(request.args.get("sort"), SORTS["published"])
 
+    q = (request.args.get("q") or "").strip()
+    free_text = bool(q) and not tag_for(q)
     with db.connect() as conn:
-        where, params = _filters(conn)
+        # Le repli ne dépend que du terme : si aucun PRODUIT ne le porte (« ssrf »), on élargit
+        # à la description. Il ne doit pas se déclencher parce que la sévérité ou le filtre PoC
+        # ont vidé le résultat — sinon ces filtres feraient réapparaître le bruit.
+        loose = False
+        if free_text and request.args.get("strict") != "1":
+            tokens = [f"%{t}%" for t in q.lower().split()]
+            clause = " AND ".join(["search_prod LIKE ?"] * len(tokens))
+            loose = conn.execute(f"SELECT COUNT(*) FROM cves WHERE {clause}", tokens).fetchone()[0] == 0
+        where, params = _filters(conn, loose=loose)
         total = conn.execute(f"SELECT COUNT(*) FROM cves{where}", params).fetchone()[0]
         rows = conn.execute(
             f"""SELECT id, published, description, score, severity, tags, has_poc, poc_count, max_stars,
@@ -142,22 +202,13 @@ def list_cves():
                 FROM cves{where} ORDER BY {order} LIMIT ? OFFSET ?""",
             params + [per_page, (page - 1) * per_page]).fetchall()
 
-        # Compteurs par tag (tous filtres appliqués sauf le filtre tag lui-même)
-        where_nt, params_nt = _filters(conn, include_tags=False)
-        counts = conn.execute(
-            f"""SELECT t.tag, COUNT(*) AS n FROM cve_tags t JOIN cves ON cves.id = t.cve_id{where_nt}
-                GROUP BY t.tag ORDER BY n DESC, t.tag""", params_nt).fetchall()
-
     items = [{
         "id": r["id"], "published": r["published"], "score": r["score"], "severity": r["severity"],
         "summary": (r["description"] or "")[:220], "tags": json.loads(r["tags"]),
         "has_poc": bool(r["has_poc"]), "poc_count": r["poc_count"],
         "max_stars": r["max_stars"] if r["max_stars"] >= 0 else None, "liked": bool(r["liked"]),
     } for r in rows]
-    # Tous les tags de la taxonomie sont renvoyés (même à 0) pour pouvoir lancer une recherche NVD
-    by_tag = {r["tag"]: r["n"] for r in counts}
-    tags = sorted(({"tag": t, "count": by_tag.get(t, 0)} for t in TAGS), key=lambda t: (-t["count"], t["tag"].lower()))
-    return jsonify(total=total, page=page, per_page=per_page, items=items, tags=tags)
+    return jsonify(total=total, page=page, per_page=per_page, items=items)
 
 
 @app.get("/api/cves/<cve_id>")
@@ -172,7 +223,7 @@ def get_cve(cve_id):
             try:
                 updater.search_nvd(conn, cve_id)
             except Exception as e:  # noqa: BLE001
-                logging.warning("Récupération de %s en échec : %s", cve_id, e)
+                logging.warning("Fetching %s failed: %s", cve_id, e)
             r = conn.execute("SELECT * FROM cves WHERE id = ?", (cve_id,)).fetchone()
         liked = conn.execute("SELECT 1 FROM likes WHERE cve_id = ?", (cve_id,)).fetchone() is not None
         aliases = [a[0] for a in conn.execute("SELECT alias FROM cve_aliases WHERE cve_id = ?", (cve_id,))]
@@ -214,12 +265,14 @@ def set_like(cve_id):
 
 @app.get("/api/trending")
 def trending():
+    # La période suit le menu « Recherche sur… » : Trending et la liste parlent de la même fenêtre
+    days = request.args.get("days", updater.TRENDING_DAYS, type=int)
     with db.connect() as conn:
-        items = updater.get_trending(conn)
+        items = updater.get_trending(conn, days)
         ids = list({i["cve_id"] for i in items})
         marks = ",".join("?" * len(ids))
         known = {r["id"]: r for r in conn.execute(
-            f"SELECT id, score, severity, description, tags, has_poc FROM cves WHERE id IN ({marks})", ids)} if ids else {}
+            f"SELECT id, score, severity, description, tags, has_poc, pocs FROM cves WHERE id IN ({marks})", ids)} if ids else {}
         likes = {r[0] for r in conn.execute(f"SELECT cve_id FROM likes WHERE cve_id IN ({marks})", ids)} if ids else set()
     missing = [i for i in ids if i not in known]
     if missing:
@@ -227,11 +280,32 @@ def trending():
     out = []
     for i in items:
         r = known.get(i["cve_id"])
-        out.append({**i, "liked": i["cve_id"] in likes, "known": r is not None,
+        # La recherche GitHub ne voit que les dépôts créés dans la fenêtre. On complète avec
+        # tous les PoC connus de la CVE (index PoC-in-GitHub), sinon la carte annonce moins
+        # d'étoiles que le panneau de détail pour la même vulnérabilité.
+        pocs = [{"name": i["name"], "url": i["url"], "stars": i["stars"], "created": i["created"]},
+                *i["others"]]
+        seen = {p["url"].rstrip("/").lower() for p in pocs}
+        for p in (json.loads(r["pocs"]) if r else []):
+            if p.get("stars") is None:
+                continue                      # Exploit-DB / référence NVD : pas d'étoiles
+            url = (p.get("url") or "").rstrip("/").lower()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            pocs.append({"name": p["name"], "url": p["url"], "stars": p["stars"],
+                         "created": p.get("updated")})
+        pocs.sort(key=lambda p: -(p["stars"] or 0))
+        best, others = pocs[0], pocs[1:]
+        out.append({**i, **best, "others": others,
+                    "poc_count": len(pocs), "total_stars": sum(p["stars"] or 0 for p in pocs),
+                    "liked": i["cve_id"] in likes, "known": r is not None,
                     "score": r["score"] if r else None, "severity": r["severity"] if r else None,
                     "summary": (r["description"] or "")[:220] if r else None,
                     "tags": json.loads(r["tags"]) if r else []})
-    return jsonify(items=out, pending=len(missing), days=updater.TRENDING_DAYS)
+    # Le classement suit les étoiles réellement affichées
+    out.sort(key=lambda x: -(x["stars"] or 0))
+    return jsonify(items=out, pending=len(missing), days=max(1, min(days, 1095)))
 
 
 def _run_searches(conn, items, days, progress_key=None):
@@ -261,14 +335,14 @@ def search_nvd():
     tag = body.get("tag") if body.get("tag") in TAGS else tag_for(term)
     terms = search_terms(tag) if tag else [term]
     if not tag and not 3 <= len(term) <= 100:
-        return jsonify(error="Terme trop court ou trop long"), 400
+        return jsonify(error="Term too short or too long"), 400
     days = body.get("days") or updater.SEARCH_DEFAULT_DAYS
     try:
         with db.connect() as conn:
             total = _run_searches(conn, [(term or tag, terms, not tag, False)], days)
     except Exception as e:  # noqa: BLE001 — erreur réseau / quota NVD remontée à l'interface
-        logging.warning("Recherche NVD « %s » en échec : %s", term or tag, e)
-        return jsonify(error="NVD indisponible, réessayez dans un instant"), 502
+        logging.warning("NVD search \"%s\" failed: %s", term or tag, e)
+        return jsonify(error="NVD unavailable, try again in a moment"), 502
     return jsonify(term=", ".join(terms), **total)
 
 
@@ -277,7 +351,7 @@ def search_nvd():
 def _magic_name(name):
     name = " ".join((name or "").split())
     if not 1 <= len(name) <= 60:
-        abort(400, "Nom invalide")
+        abort(400, "Invalid name")
     return name
 
 
@@ -292,7 +366,7 @@ def magic_create():
     name = _magic_name((request.get_json(silent=True) or {}).get("name"))
     with db.connect() as conn:
         if magic.get_terms(conn, name) is not None:
-            return jsonify(error="Un magic filter porte déjà ce nom"), 409
+            return jsonify(error="A magic filter already has that name"), 409
         magic.create(conn, name)
         return jsonify(magic.all_filters(conn))
 
@@ -337,9 +411,9 @@ def magic_search(name):
                 items.append((t, search_terms(tag) if tag else [t], False, True))
             total = _run_searches(conn, items, days, progress_key="magic")
     except Exception as e:  # noqa: BLE001
-        logging.warning("Magic filter « %s » en échec : %s", name, e)
+        logging.warning("Magic filter \"%s\" failed: %s", name, e)
         updater.search_progress.pop("magic", None)
-        return jsonify(error="NVD indisponible, réessayez dans un instant"), 502
+        return jsonify(error="NVD unavailable, try again in a moment"), 502
     return jsonify(term=name, **total)
 
 
@@ -366,17 +440,17 @@ def get_settings():
 def set_nvd_key():
     key = ((request.get_json(silent=True) or {}).get("key") or "").strip()
     if not 8 <= len(key) <= 100:
-        return jsonify(error="Clé invalide (longueur inattendue)"), 400
+        return jsonify(error="Invalid key (unexpected length)"), 400
     valid = updater.validate_api_key(key)
     if valid is None:
-        return jsonify(error="NVD injoignable : clé non vérifiable, réessayez"), 502
+        return jsonify(error="NVD unreachable: key could not be checked, try again"), 502
     if not valid:
-        return jsonify(error="Clé refusée par la NVD"), 400
+        return jsonify(error="Key rejected by the NVD"), 400
     with db.connect() as conn:
         db.set_meta(conn, "nvd_api_key", key)
         conn.commit()
         updater.set_api_key(key)
-        logging.info("Clé NVD enregistrée (…%s) : recherches accélérées", key[-4:])
+        logging.info("NVD key saved (…%s): searches sped up", key[-4:])
         return jsonify(ok=True, nvd_key=_nvd_key_state(conn))
 
 
@@ -402,7 +476,7 @@ def get_status():
 @app.post("/api/update")
 def trigger_update():
     if updater.status.as_dict()["running"]:
-        return jsonify(started=False, reason="Mise à jour déjà en cours"), 409
+        return jsonify(started=False, reason="Update already running"), 409
     updater.start_update_thread()
     return jsonify(started=True)
 
@@ -417,15 +491,21 @@ def startup():
         # Texte de recherche v2 (sans les descriptions de PoC) : recalcul unique de toutes les CVE ;
         # sinon on garde les surnoms (RedSun…) à jour dans le texte de leurs CVE
         if db.get_meta(conn, "search_text_version") != "2":
-            logging.info("Recalcul du texte de recherche…")
+            logging.info("Rebuilding the search text…")
             updater.rebuild_pocs(conn, [r[0] for r in conn.execute("SELECT id FROM cves")])
             db.set_meta(conn, "search_text_version", "2")
             conn.commit()
         else:
             updater.rebuild_pocs(conn, [r[0] for r in conn.execute("SELECT DISTINCT cve_id FROM cve_aliases")])
+        # Index de recherche par produit : calcul unique pour les CVE déjà en base
+        if db.get_meta(conn, "search_prod_version") != "2":
+            logging.info("Building the per-product search index…")
+            updater.rebuild_pocs(conn, [r[0] for r in conn.execute("SELECT id FROM cves")])
+            db.set_meta(conn, "search_prod_version", "2")
+            conn.commit()
         # Date du PoC le plus récent : calcul unique pour les CVE déjà en base
         if db.get_meta(conn, "poc_date_version") != "1":
-            logging.info("Calcul des dates de PoC…")
+            logging.info("Computing PoC dates…")
             updater.rebuild_pocs(conn, [r[0] for r in conn.execute(
                 """SELECT id FROM cves WHERE has_poc = 1 OR id IN (SELECT cve_id FROM poc_cache)
                    OR id IN (SELECT cve_id FROM exploitdb) OR id IN (SELECT cve_id FROM github_pocs)""")])
@@ -434,10 +514,10 @@ def startup():
         last = db.get_meta(conn, "last_update")
         backfilled = db.get_meta(conn, "versions_backfilled") == "1"
     if not backfilled:
-        logging.info("Rattrapage des plages de versions en arrière-plan")
+        logging.info("Backfilling version ranges in the background")
         threading.Thread(target=updater.backfill_versions, daemon=True).start()
     elif not last or date.fromisoformat(last[:10]) < date.today():
-        logging.info("Données absentes ou datant d'avant aujourd'hui : mise à jour en arrière-plan")
+        logging.info("Data missing or older than today: updating in the background")
         updater.start_update_thread()
 
 

@@ -136,11 +136,14 @@ def init():
                 conn.execute(f'DROP TABLE IF EXISTS "{name}"')
         conn.executescript(SCHEMA)
         # Migration douce : colonne ajoutée après la v2
-        for column in ("pinned INTEGER DEFAULT 0", "poc_date TEXT"):
+        for column in ("pinned INTEGER DEFAULT 0", "poc_date TEXT", "search_prod TEXT"):
             try:
                 conn.execute(f"ALTER TABLE cves ADD COLUMN {column}")
             except sqlite3.OperationalError:
                 pass
+        # Fonctionnalité « Articles » retirée : on nettoie les bases existantes
+        conn.execute("DROP TABLE IF EXISTS articles")
+        conn.execute("DELETE FROM meta WHERE key = 'articles_last_refresh'")
         set_meta(conn, "schema_version", SCHEMA_VERSION)
 
 
